@@ -46,11 +46,17 @@ vprintf_like_t s_orig_vprintf = nullptr;
 portMUX_TYPE   s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 void ring_put(const char *s, size_t n) {
-    portENTER_CRITICAL(&s_mux);
-    for (size_t i = 0; i < n; ++i) {
-        s_ring.data[s_ring.head] = s[i];
-        s_ring.head = (s_ring.head + 1) % kRing;
+    if (n == 0) return;
+    if (n > kRing) {
+        s += n - kRing;
+        n = kRing;
     }
+    portENTER_CRITICAL(&s_mux);
+    size_t first = kRing - s_ring.head;
+    if (first > n) first = n;
+    memcpy(s_ring.data + s_ring.head, s, first);
+    if (n > first) memcpy(s_ring.data, s + first, n - first);
+    s_ring.head = (s_ring.head + n) % kRing;
     s_ring.used = s_ring.used + n > kRing ? kRing : s_ring.used + n;
     portEXIT_CRITICAL(&s_mux);
 }
@@ -59,7 +65,10 @@ void ring_put(const char *s, size_t n) {
 size_t ring_copy(char *out) {
     portENTER_CRITICAL(&s_mux);
     size_t n = s_ring.used, start = (s_ring.head + kRing - n) % kRing;
-    for (size_t i = 0; i < n; ++i) out[i] = s_ring.data[(start + i) % kRing];
+    size_t first = kRing - start;
+    if (first > n) first = n;
+    memcpy(out, s_ring.data + start, first);
+    if (n > first) memcpy(out + first, s_ring.data, n - first);
     portEXIT_CRITICAL(&s_mux);
     return n;
 }
@@ -152,6 +161,7 @@ bool errlog_save(const char *status) {
     next_name(path, sizeof path, "ERR", "TXT");
     FILE *f = fopen(path, "w");
     if (!f) {
+        if (!sdlog_active()) sdlog_unmount_card();
         snprintf(s_message, sizeof s_message, "Couldn't create a file on the SD card");
         return false;
     }
@@ -197,19 +207,31 @@ bool errlog_save(const char *status) {
         size_t addr = 0, size = 0;
         const esp_partition_t *part =
             esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, nullptr);
-        if (part && esp_core_dump_image_get(&addr, &size) == ESP_OK && size && size <= part->size) {
+        if (part && esp_core_dump_image_get(&addr, &size) == ESP_OK && size && size <= part->size &&
+            addr >= part->address && (addr - part->address) + size <= part->size) {
             next_name(core_path, sizeof core_path, "COR", "BIN");      // 8.3 names: COR00001.BIN
             FILE *c = fopen(core_path, "wb");
             if (c) {
                 static uint8_t buf[1024];
                 size_t off = addr - part->address;
+                bool core_ok = true;
                 for (size_t done = 0; done < size; done += sizeof buf) {
                     size_t n = size - done < sizeof buf ? size - done : sizeof buf;
-                    if (esp_partition_read(part, off + done, buf, n) != ESP_OK) break;
-                    fwrite(buf, 1, n, c);
+                    if (esp_partition_read(part, off + done, buf, n) != ESP_OK ||
+                        fwrite(buf, 1, n, c) != n) {
+                        core_ok = false;
+                        break;
+                    }
                 }
+                if (core_ok) core_ok = !ferror(c) && fflush(c) == 0 && fsync(fileno(c)) == 0;
                 fclose(c);
-                fprintf(f, "Full crash dump saved as %s (%u bytes)\n", core_path + 4, (unsigned)size);
+                if (core_ok) {
+                    fprintf(f, "Full crash dump saved as %s (%u bytes)\n", core_path + 4, (unsigned)size);
+                } else {
+                    unlink(core_path);
+                    core_path[0] = 0;
+                    fprintf(f, "Full crash dump could not be saved\n");
+                }
             } else {
                 core_path[0] = 0;
             }
@@ -229,9 +251,10 @@ bool errlog_save(const char *status) {
         fwrite(cur, 1, n, f);
         free(cur);
     }
-    bool ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+    bool ok = !ferror(f) && fflush(f) == 0 && fsync(fileno(f)) == 0;
     fclose(f);
     if (!ok) {
+        if (!sdlog_active()) sdlog_unmount_card();
         snprintf(s_message, sizeof s_message, "The SD card write failed");
         return false;
     }

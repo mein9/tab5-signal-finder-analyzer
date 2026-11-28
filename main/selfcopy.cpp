@@ -1,6 +1,7 @@
 #include "selfcopy.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -14,6 +15,7 @@
 #include "esp_partition.h"
 #include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 #include "sdlog.h"
@@ -24,11 +26,23 @@ const char *TAG = "finder_copy";
 
 const char *kTarget = "/sd/signal_finder.bin";
 const char *kTemp = "/sd/sigfind.tmp";
+const char *kBackup = "/sd/sigfind.bak";
 // Names this app's file has had before. The user can choose to delete these.
 const char *kOldNames[] = {"/sd/ble-finder.bin", "/sd/ble_finder.bin", "/sd/signal-finder.bin"};
 
-volatile UsbCommand s_command = UsbCommand::None;
-volatile int s_arg_x = 0, s_arg_y = 0;
+struct UsbCmdMsg {
+    UsbCommand cmd;
+    int        x;
+    int        y;
+};
+
+QueueHandle_t s_cmd_q = nullptr;
+
+void enqueue_cmd(UsbCommand cmd, int x = 0, int y = 0) {
+    if (!s_cmd_q) return;
+    UsbCmdMsg m{cmd, x, y};
+    xQueueSend(s_cmd_q, &m, 0);
+}
 
 void command_task(void *) {
     usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
@@ -39,56 +53,67 @@ void command_task(void *) {
     }
     char line[40];
     size_t n = 0;
+    bool discard = false;
     for (;;) {
         uint8_t c;
         if (usb_serial_jtag_read_bytes(&c, 1, pdMS_TO_TICKS(500)) != 1) continue;
         if (c == '\r' || c == '\n') {
-            line[n] = 0;
-            if (strcmp(line, "sdcopy") == 0) {
-                s_command = UsbCommand::CopyAppToSd;
-                ESP_LOGI(TAG, "USB command: copy the app to the SD card");
-            } else if (strcmp(line, "radiofw") == 0) {
-                s_command = UsbCommand::RadioFirmware;
-            } else if (strcmp(line, "sdclean") == 0) {
-                s_command = UsbCommand::RemoveOldCopies;
-                ESP_LOGI(TAG, "USB command: delete older copies from the SD card");
-            } else if (strcmp(line, "shot") == 0) {
-                s_command = UsbCommand::Screenshot;
-            } else if (strncmp(line, "key ", 4) == 0) {
-                s_arg_x = atoi(line + 4);
-                s_command = UsbCommand::Key;
-            } else if (strncmp(line, "flick ", 6) == 0) {
-                s_arg_x = atoi(line + 6);
-                s_command = UsbCommand::Flick;
-            } else if (strncmp(line, "tap ", 4) == 0) {
-                int x = 0, y = 0;
-                if (sscanf(line + 4, "%d %d", &x, &y) == 2) {
-                    s_arg_x = x;
-                    s_arg_y = y;
-                    s_command = UsbCommand::Tap;
+            if (!discard) {
+                line[n] = 0;
+                if (strcmp(line, "sdcopy") == 0) {
+                    enqueue_cmd(UsbCommand::CopyAppToSd);
+                    ESP_LOGI(TAG, "USB command: copy the app to the SD card");
+                } else if (strcmp(line, "radiofw") == 0) {
+                    enqueue_cmd(UsbCommand::RadioFirmware);
+                } else if (strcmp(line, "sdclean") == 0) {
+                    enqueue_cmd(UsbCommand::RemoveOldCopies);
+                    ESP_LOGI(TAG, "USB command: delete older copies from the SD card");
+                } else if (strcmp(line, "shot") == 0) {
+                    enqueue_cmd(UsbCommand::Screenshot);
+                } else if (strncmp(line, "key ", 4) == 0) {
+                    enqueue_cmd(UsbCommand::Key, atoi(line + 4), 0);
+                } else if (strncmp(line, "flick ", 6) == 0) {
+                    enqueue_cmd(UsbCommand::Flick, atoi(line + 6), 0);
+                } else if (strncmp(line, "tap ", 4) == 0) {
+                    int x = 0, y = 0;
+                    if (sscanf(line + 4, "%d %d", &x, &y) == 2) {
+                        enqueue_cmd(UsbCommand::Tap, x, y);
+                    }
+                } else if (n) {
+                    ESP_LOGW(TAG, "unknown USB command");
                 }
-            } else if (n) {
-                ESP_LOGW(TAG, "unknown USB command");
             }
             n = 0;
+            discard = false;
+        } else if (discard) {
+            continue;
         } else if (n < sizeof line - 1 && c >= 0x20 && c < 0x7F) {
             line[n++] = (char)c;
         } else {
-            n = 0;      // too long or not text: start over
+            n = 0;      // too long or not text: ignore the rest of this line
+            discard = true;
         }
     }
 }
 
 } // namespace
 
-void usb_commands_start() { xTaskCreatePinnedToCore(command_task, "usbcmd", 4096, nullptr, 2, nullptr, 0); }
+void usb_commands_start() {
+    s_cmd_q = xQueueCreate(8, sizeof(UsbCmdMsg));
+    if (!s_cmd_q) {
+        ESP_LOGW(TAG, "USB command queue allocation failed");
+        return;
+    }
+    xTaskCreatePinnedToCore(command_task, "usbcmd", 4096, nullptr, 2, nullptr, 0);
+}
 
 UsbCommand usb_command_take(int *x, int *y) {
-    UsbCommand c = s_command;
-    s_command = UsbCommand::None;
-    *x = s_arg_x;
-    *y = s_arg_y;
-    return c;
+    if (!s_cmd_q) return UsbCommand::None;
+    UsbCmdMsg m;
+    if (xQueueReceive(s_cmd_q, &m, 0) != pdTRUE) return UsbCommand::None;
+    if (x) *x = m.x;
+    if (y) *y = m.y;
+    return m.cmd;
 }
 
 bool app_copy_to_sd(char *msg, size_t n) {
@@ -147,15 +172,27 @@ bool app_copy_to_sd(char *msg, size_t n) {
 
     if (!ok) {
         unlink(kTemp);
+        if (!sdlog_active()) sdlog_unmount_card();
         snprintf(msg, n, "Copying to the SD card failed; the card was left as it was");
         return false;
     }
-    unlink(kTarget);
+    struct stat st;
+    bool had_target = stat(kTarget, &st) == 0;
+    if (had_target) {
+        unlink(kBackup);
+        if (rename(kTarget, kBackup) != 0) {
+            unlink(kTemp);
+            snprintf(msg, n, "Couldn't replace the existing file on the SD card");
+            return false;
+        }
+    }
     if (rename(kTemp, kTarget) != 0) {
+        if (had_target) rename(kBackup, kTarget);
         unlink(kTemp);
         snprintf(msg, n, "Couldn't name the file on the SD card");
         return false;
     }
+    if (had_target) unlink(kBackup);
     const esp_app_desc_t *app = esp_app_get_description();
     snprintf(msg, n, "Version %s copied to the SD card as signal_finder.bin", app->version);
     ESP_LOGI(TAG, "%s (%u bytes, checksum %08lx)", msg, (unsigned)total, (unsigned long)crc_file);

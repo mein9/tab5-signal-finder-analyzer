@@ -28,6 +28,7 @@ void ble_demo_set_scanning();
 enum class RadioUpdate : uint8_t { Idle, Running, Done, Failed };
 void        radio_update_force();      // same, whenever the link to the radio chip is up
 void        radio_update_start();      // only valid when state is ControllerFailed
+void        radio_update_dismiss();    // clears a Failed state so the user can return to the app
 RadioUpdate radio_update_state();
 int         radio_update_percent();
 const char *radio_update_message();

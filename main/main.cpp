@@ -20,6 +20,7 @@
 #include "devices.h"
 #include "demo.h"
 #include "errlog.h"
+#include "sdlog.h"
 #include "sdr.h"
 #include "selfcopy.h"
 #include "kbd.h"
@@ -96,13 +97,8 @@ static uint8_t record_start() {
 #define HANDOVER_TEST 0
 
 // When this app is installed under the M5Launcher, a power-on should show the
-// Launcher first. The Launcher's boot loader does that only when the chip
-// reports a plain power-on. Some Tab5 units report a watchdog reset instead
-// (the first boot attempt after power-up times out and the chip retries), so
-// the boot loader starts this app directly and the Launcher is never seen.
-//
-// So: if this start came from a power-on, and there is a Launcher to go to,
-// make the Launcher the boot target and restart into it.
+// Launcher first. Only hand over on a true power-on reset (never on a watchdog
+// crash or when a crash dump is waiting), so crash logs are never wiped.
 //
 // The catch is that the Launcher starting this app arrives with the very same
 // reset code as a power-on. The Launcher's own "init" flag tells them apart:
@@ -111,9 +107,9 @@ static uint8_t record_start() {
 // Tab5 was switched on (hand over).
 static void hand_over_to_launcher_on_power_on(uint8_t launcher_init) {
     const int reason = (int)esp_rom_get_reset_reason(0);
-    const bool power_on = reason == 1 /* power-on */ || reason == 7 /* watchdog retry at power-up */ ||
+    const bool power_on = reason == 1 /* power-on */ ||
                           (HANDOVER_TEST && reason == 23 /* USB restart */);
-    if (!power_on || launcher_init != 0) return;
+    if (!power_on || launcher_init != 0 || errlog_crashed()) return;
 
     // Only when running from a Launcher app slot, with a Launcher present.
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -150,6 +146,7 @@ extern "C" void app_main(void) {
              (int)M5.Display.width(), (int)M5.Display.height(), (int)M5.Imu.isEnabled());
 
     sdr_power_on();     // USB-A port, for an RTL-SDR dongle
+    sdlog_init();
     devices_init();
     ui_init();
     vTaskDelay(pdMS_TO_TICKS(300));   // give the C6 a moment after power-up

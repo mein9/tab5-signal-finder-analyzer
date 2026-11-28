@@ -13,12 +13,16 @@ namespace {
 
 constexpr size_t kMaxDevices = 256;
 constexpr size_t kMaxSamples = 2048;
+constexpr size_t kMaxProtected = 32;
+constexpr uint32_t kStreakResetMs = 120000;   // absence > 2 min starts a fresh follow window
+constexpr uint32_t kStreakPingMs  = 15000;    // count distinct 15 s sighting intervals
 
 struct Device {
     bool     used;
     uint8_t  addr[6];
     uint8_t  addr_type;
     char     name[32];
+    bool     name_complete; // true if `name` came from a Complete Local Name (0x09)
     Kind     kind;
     uint32_t sig;
     uint16_t company;
@@ -32,8 +36,10 @@ struct Device {
     int8_t   peak;
     uint32_t first_ms;
     uint32_t last_ms;
+    uint32_t last_ping_ms;
+    uint32_t streak_pings;
     uint32_t count;
-    uint32_t motion0;      // s_motion_s when first heard
+    uint32_t motion0;      // s_motion_s when first heard in the current streak
 };
 
 constexpr float   kRankStep = 6.0f;   // dB a signal must change before its row moves
@@ -43,6 +49,8 @@ Sample            s_samples[kMaxSamples];
 size_t            s_sample_head = 0;   // next write index
 size_t            s_sample_n = 0;
 Target            s_target;
+ProtectedDevice   s_prot[kMaxProtected];
+size_t            s_prot_n = 0;
 uint32_t          s_heard = 0;
 uint32_t          s_motion_s = 0;
 SemaphoreHandle_t s_lock;
@@ -51,6 +59,11 @@ struct Lock {
     Lock() { xSemaphoreTake(s_lock, portMAX_DELAY); }
     ~Lock() { xSemaphoreGive(s_lock); }
 };
+
+inline uint32_t elapsed_ms(uint32_t now, uint32_t then) {
+    int32_t diff = (int32_t)(now - then);
+    return diff > 0 ? (uint32_t)diff : 0u;
+}
 
 // Apple proximity-pairing model ids (bytes 2-3 of the 0x07 message).
 // Best-effort: unknown ids fall back to "AirPods / Beats".
@@ -95,6 +108,7 @@ int rank(Kind k) {
 
 struct Parsed {
     char     name[32] = {0};
+    bool     name_complete = false;
     Kind     kind = Kind::Unknown;
     uint32_t sig = 0;
     uint16_t company = 0xFFFF;
@@ -120,7 +134,8 @@ void parse_apple(const uint8_t *p, size_t n, Parsed &r) {
             r.kind = Kind::FindMy;
             r.apple_type = 0x12;
             r.findmy_len = len;
-            r.sig = 0x12000000u;
+            // Near-owner Find My beacons have no device-specific payload, so do
+            // not assign a shared signature that would merge unrelated devices.
         } else if (rank(r.kind) < rank(Kind::Apple)) {
             r.kind = Kind::Apple;
             r.apple_type = type;
@@ -149,6 +164,7 @@ Parsed parse(const uint8_t *d, size_t n) {
             if (t == 0x09 || r.name[0] == 0) {
                 memcpy(r.name, p, c);
                 r.name[c] = 0;
+                r.name_complete = (t == 0x09);
                 for (size_t k = 0; k < c; ++k)
                     if ((uint8_t)r.name[k] < 0x20 || (uint8_t)r.name[k] > 0x7E) r.name[k] = '?';
             }
@@ -248,7 +264,40 @@ void describe(const Device &d, DeviceView &v) {
 bool matches_target(const Device &d) {
     if (!s_target.active) return false;
     if (s_target.by_sig) return d.sig != 0 && d.sig == s_target.sig;
-    return same_addr(d.addr, s_target.addr);
+    return d.addr_type == s_target.addr_type && same_addr(d.addr, s_target.addr);
+}
+
+bool is_protected(const Device &d) {
+    if (matches_target(d)) return true;
+    for (size_t i = 0; i < s_prot_n; ++i) {
+        const auto &p = s_prot[i];
+        if (p.by_sig ? (p.sig != 0 && d.sig == p.sig)
+                     : (d.addr_type == p.addr_type && same_addr(d.addr, p.addr)))
+            return true;
+    }
+    return false;
+}
+
+void fill_view(const Device &d, uint32_t t, DeviceView &v) {
+    v = DeviceView{};
+    v.rank = d.rank;
+    memcpy(v.addr, d.addr, 6);
+    v.addr_type = d.addr_type;
+    v.kind = d.kind;
+    v.sig = d.sig;
+    v.rssi = d.ema;
+    v.peak = d.peak;
+    v.age_ms = elapsed_ms(t, d.last_ms);
+    v.count = d.count;
+    v.channel = d.channel;
+    memcpy(v.name, d.name, sizeof v.name);
+    v.seen_ms = elapsed_ms(t, d.first_ms);
+    v.moved_s = s_motion_s >= d.motion0 ? (s_motion_s - d.motion0) : 0u;
+    v.streak_pings = d.streak_pings;
+    v.away = d.kind == Kind::FindMy && d.findmy_len > 2;
+    // Public addresses, Wi-Fi, and "static random" ones (top bits 11) stay put.
+    v.stable_addr = d.addr_type != 1 || (d.addr[5] & 0xC0) == 0xC0;
+    describe(d, v);
 }
 
 } // namespace
@@ -264,19 +313,22 @@ void devices_feed(const uint8_t addr[6], uint8_t addr_type, int8_t rssi,
                   const uint8_t *data, size_t len) {
     if (rssi == 127 || rssi < -110) return;            // 127 = not available
     Parsed p = parse(data, len);
-    uint32_t t = now_ms();
 
     Lock lock;
+    uint32_t t = now_ms();
     ++s_heard;
 
-    Device *d = nullptr, *free_slot = nullptr, *oldest = nullptr;
+    Device *d = nullptr, *free_slot = nullptr, *oldest = nullptr, *oldest_any = nullptr;
+    uint32_t oldest_age = 0, oldest_any_age = 0;
     for (auto &e : s_dev) {
         if (!e.used) { if (!free_slot) free_slot = &e; continue; }
         if (e.addr_type == addr_type && same_addr(e.addr, addr)) { d = &e; break; }
-        if (!oldest || e.last_ms < oldest->last_ms) oldest = &e;
+        uint32_t age = elapsed_ms(t, e.last_ms);
+        if (!oldest_any || age > oldest_any_age) { oldest_any = &e; oldest_any_age = age; }
+        if (!is_protected(e) && (!oldest || age > oldest_age)) { oldest = &e; oldest_age = age; }
     }
     if (!d) {
-        d = free_slot ? free_slot : oldest;
+        d = free_slot ? free_slot : (oldest ? oldest : oldest_any);
         memset(d, 0, sizeof *d);
         d->used = true;
         memcpy(d->addr, addr, 6);
@@ -285,10 +337,25 @@ void devices_feed(const uint8_t addr[6], uint8_t addr_type, int8_t rssi,
         d->ema = rssi;
         d->peak = rssi;
         d->first_ms = t;
+        d->last_ping_ms = t;
+        d->streak_pings = 1;
         d->motion0 = s_motion_s;
+    } else if (d->count > 0) {
+        if (elapsed_ms(t, d->last_ms) > kStreakResetMs) {
+            d->first_ms = t;
+            d->motion0 = s_motion_s;
+            d->last_ping_ms = t;
+            d->streak_pings = 1;
+        } else if (elapsed_ms(t, d->last_ping_ms) >= kStreakPingMs) {
+            ++d->streak_pings;
+            d->last_ping_ms = t;
+        }
     }
 
-    if (p.name[0]) memcpy(d->name, p.name, sizeof d->name);
+    if (p.name[0] && (p.name_complete || !d->name_complete || d->name[0] == 0)) {
+        memcpy(d->name, p.name, sizeof d->name);
+        if (p.name_complete) d->name_complete = true;
+    }
     if (p.company != 0xFFFF) d->company = p.company;
     if (rank(p.kind) >= rank(d->kind) && p.kind != Kind::Unknown) {
         d->kind = p.kind;
@@ -300,7 +367,7 @@ void devices_feed(const uint8_t addr[6], uint8_t addr_type, int8_t rssi,
     if (d->kind == Kind::Unknown && d->name[0]) d->kind = Kind::Named;
 
     // Smooth more when packets arrive in bursts.
-    float a = (t - d->last_ms > 1500) ? 0.6f : 0.25f;
+    float a = (elapsed_ms(t, d->last_ms) > 1500) ? 0.6f : 0.25f;
     d->ema = d->count ? d->ema + a * (rssi - d->ema) : rssi;
     if (rssi > d->peak) d->peak = rssi;
     d->last_ms = t;
@@ -315,20 +382,23 @@ void devices_feed(const uint8_t addr[6], uint8_t addr_type, int8_t rssi,
 
 void devices_feed_wifi(const uint8_t bssid[6], const char *ssid, int8_t rssi,
                        uint8_t channel, uint8_t authmode) {
-    uint32_t t = now_ms();
     // Show BSSIDs in the same byte order as Bluetooth addresses (reversed in storage).
     uint8_t addr[6];
     for (int i = 0; i < 6; ++i) addr[i] = bssid[5 - i];
 
     Lock lock;
-    Device *d = nullptr, *free_slot = nullptr, *oldest = nullptr;
+    uint32_t t = now_ms();
+    Device *d = nullptr, *free_slot = nullptr, *oldest = nullptr, *oldest_any = nullptr;
+    uint32_t oldest_age = 0, oldest_any_age = 0;
     for (auto &e : s_dev) {
         if (!e.used) { if (!free_slot) free_slot = &e; continue; }
         if (e.addr_type == kAddrTypeWifi && same_addr(e.addr, addr)) { d = &e; break; }
-        if (!oldest || e.last_ms < oldest->last_ms) oldest = &e;
+        uint32_t age = elapsed_ms(t, e.last_ms);
+        if (!oldest_any || age > oldest_any_age) { oldest_any = &e; oldest_any_age = age; }
+        if (!is_protected(e) && (!oldest || age > oldest_age)) { oldest = &e; oldest_age = age; }
     }
     if (!d) {
-        d = free_slot ? free_slot : oldest;
+        d = free_slot ? free_slot : (oldest ? oldest : oldest_any);
         memset(d, 0, sizeof *d);
         d->used = true;
         memcpy(d->addr, addr, 6);
@@ -338,6 +408,8 @@ void devices_feed_wifi(const uint8_t bssid[6], const char *ssid, int8_t rssi,
         d->ema = rssi;
         d->peak = rssi;
         d->first_ms = t;
+        d->last_ping_ms = t;
+        d->streak_pings = 1;
         d->motion0 = s_motion_s;
     }
     size_t n = strnlen(ssid, 32);
@@ -379,33 +451,17 @@ static bool passes(const Device &d, Filter f) {
 
 void devices_snapshot(std::vector<DeviceView> &out, Filter filter, uint32_t max_age_ms) {
     out.clear();
-    uint32_t t = now_ms();
     {
         Lock lock;
+        uint32_t t = now_ms();
         for (auto &d : s_dev) {
-            if (!d.used || t - d.last_ms > max_age_ms || !passes(d, filter)) continue;
+            if (!d.used || elapsed_ms(t, d.last_ms) > max_age_ms || !passes(d, filter)) continue;
             // The list is ordered by a strength that only follows the real one
             // once it has moved by more than kRankStep, so rows don't keep
             // swapping places over normal signal flutter.
             if (d.rank == 0 || fabsf(d.ema - d.rank) > kRankStep) d.rank = d.ema;
-            DeviceView v{};
-            v.rank = d.rank;
-            memcpy(v.addr, d.addr, 6);
-            v.addr_type = d.addr_type;
-            v.kind = d.kind;
-            v.sig = d.sig;
-            v.rssi = d.ema;
-            v.peak = d.peak;
-            v.age_ms = t - d.last_ms;
-            v.count = d.count;
-            v.channel = d.channel;
-            memcpy(v.name, d.name, sizeof v.name);
-            v.seen_ms = t - d.first_ms;
-            v.moved_s = s_motion_s - d.motion0;
-            v.away = d.kind == Kind::FindMy && d.findmy_len > 2;
-            // Public addresses, Wi-Fi, and "static random" ones (top bits 11) stay put.
-            v.stable_addr = d.addr_type != 1 || (d.addr[5] & 0xC0) == 0xC0;
-            describe(d, v);
+            DeviceView v;
+            fill_view(d, t, v);
             out.push_back(v);
         }
     }
@@ -417,15 +473,39 @@ void devices_snapshot(std::vector<DeviceView> &out, Filter filter, uint32_t max_
 }
 
 uint32_t devices_age_of(const uint8_t addr[6], uint8_t addr_type, uint32_t sig, bool by_sig) {
-    uint32_t t = now_ms(), best = UINT32_MAX;
     Lock lock;
+    uint32_t t = now_ms(), best = UINT32_MAX;
     for (const auto &d : s_dev) {
         if (!d.used) continue;
         bool hit = by_sig ? (sig != 0 && d.sig == sig)
                           : (d.addr_type == addr_type && same_addr(d.addr, addr));
-        if (hit) best = std::min(best, t - d.last_ms);
+        if (hit) best = std::min(best, elapsed_ms(t, d.last_ms));
     }
     return best;
+}
+
+bool devices_find(const uint8_t addr[6], uint8_t addr_type, uint32_t sig, bool by_sig, DeviceView &out) {
+    Lock lock;
+    uint32_t t = now_ms(), best_age = UINT32_MAX;
+    const Device *best = nullptr;
+    for (const auto &d : s_dev) {
+        if (!d.used) continue;
+        bool hit = by_sig ? (sig != 0 && d.sig == sig)
+                          : (d.addr_type == addr_type && same_addr(d.addr, addr));
+        if (!hit) continue;
+        uint32_t age = elapsed_ms(t, d.last_ms);
+        if (!best || age < best_age) { best = &d; best_age = age; }
+    }
+    if (!best) return false;
+    fill_view(*best, t, out);
+    return true;
+}
+
+void devices_set_protected(const ProtectedDevice *list, size_t n) {
+    if (!s_lock) return;
+    Lock lock;
+    s_prot_n = std::min(n, kMaxProtected);
+    if (s_prot_n && list) memcpy(s_prot, list, s_prot_n * sizeof(ProtectedDevice));
 }
 
 void devices_set_motion_s(uint32_t seconds) { Lock lock; s_motion_s = seconds; }
@@ -433,10 +513,10 @@ void devices_set_motion_s(uint32_t seconds) { Lock lock; s_motion_s = seconds; }
 uint32_t devices_heard_total() { Lock lock; return s_heard; }
 
 size_t devices_count(uint32_t max_age_ms) {
+    Lock lock;
     uint32_t t = now_ms();
     size_t n = 0;
-    Lock lock;
-    for (const auto &d : s_dev) if (d.used && t - d.last_ms <= max_age_ms) ++n;
+    for (const auto &d : s_dev) if (d.used && elapsed_ms(t, d.last_ms) <= max_age_ms) ++n;
     return n;
 }
 
@@ -446,6 +526,7 @@ void target_set(const DeviceView &dev, bool follow_type) {
     s_target.by_sig = follow_type && dev.sig != 0;
     s_target.sig = dev.sig;
     memcpy(s_target.addr, dev.addr, 6);
+    s_target.addr_type = dev.addr_type;
     s_target.wifi_channel = dev.kind == Kind::WifiAP ? dev.channel : 0;
     snprintf(s_target.label, sizeof s_target.label, "%s", dev.label);
     s_sample_head = 0;

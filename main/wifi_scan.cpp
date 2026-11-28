@@ -49,7 +49,7 @@ static bool init_wifi() {
 }
 
 static void scan_task(void *) {
-    while (!link_up()) vTaskDelay(pdMS_TO_TICKS(200));
+    while (!link_up() && ble_state() != BleState::LinkFailed) vTaskDelay(pdMS_TO_TICKS(200));
     if (ble_state() == BleState::LinkFailed) { s_state = WifiState::Failed; vTaskDelete(nullptr); return; }
 
     // Start Wi-Fi only once someone asks for it.
@@ -60,7 +60,12 @@ static void scan_task(void *) {
 
     static wifi_ap_record_t recs[64];
     for (;;) {
-        if (!s_wanted) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+        if (!s_wanted) {
+            s_state = WifiState::Paused;
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+        s_state = WifiState::Scanning;
 
         Target tg = target_get();
         wifi_scan_config_t cfg;
@@ -116,6 +121,7 @@ const char *wifi_state_text() {
     case WifiState::Off:      return "Wi-Fi off";
     case WifiState::Starting: return "Starting Wi-Fi";
     case WifiState::Scanning: return "Scanning Wi-Fi";
+    case WifiState::Paused:   return "Wi-Fi paused";
     case WifiState::Failed:   return "Wi-Fi failed";
     }
     return "";

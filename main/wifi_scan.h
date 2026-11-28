@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-enum class WifiState : uint8_t { Off, Starting, Scanning, Failed };
+enum class WifiState : uint8_t { Off, Starting, Scanning, Paused, Failed };
 
 // Starts the scan task. It waits for the radio-chip link, then scans only while
 // wifi_set_wanted(true) - so Bluetooth gets the radio to itself otherwise.

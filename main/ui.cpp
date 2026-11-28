@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <M5Unified.h>
+#include <cmath>
 #include <math.h>
 #include <string.h>
 #include <algorithm>
@@ -14,8 +15,8 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include <lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>
-#include <string.h>
 #include "nvs.h"
+#include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
 
@@ -76,6 +77,7 @@ bool     s_click_now = false;            // this frame's tap came from a PC: pre
 uint8_t  s_volume = 55;                 // percent, 0 = off
 bool     s_vol_open = false;            // volume drop-down showing
 bool     s_vol_dirty = false;           // slider moved, not saved yet
+uint32_t s_vol_save_at = 0;             // debounced NVS save time (0 = save immediately on release)
 bool     s_down = false;                // finger on the screen right now
 uint32_t s_down_since = 0;              // when it went down
 uint32_t s_last_touch = 0;              // last time the screen was touched
@@ -95,8 +97,11 @@ bool     s_forget_confirm = false;
 bool     s_launcher_confirm = false;     // "Launcher" tapped once
 bool     s_off_confirm = false;          // "Power off" tapped once
 int      s_report = 0;                   // error report pop-up: 0 none, 1 asking, 2 showing the result
+int      s_report_sel = 0;               // keyboard selection in report pop-up (0: save, 1: not now)
 uint32_t s_report_until = 0;
 char     s_note[160] = "";               // text of the result banner (s_report == 2)
+int      s_alert_sel = 0;                // keyboard selection in alert pop-up
+uint32_t s_alert_seen = 0;               // since_ms of alert currently focused
 int      s_copy = 0;                     // copy app to SD: 0 idle, 1 show "copying", 2 copy now, 4 confirm window
 bool     s_copy_delete = false;          // also delete the older copy afterwards
 bool     s_copy_has_old = false;         // an older copy is on the card
@@ -128,6 +133,11 @@ int      s_cal_n = 0;
 int64_t  s_last_imu_us = 0;
 
 // ---------------------------------------------------------------- helpers
+inline uint32_t elapsed_ms(uint32_t now, uint32_t then) {
+    int32_t diff = (int32_t)(now - then);
+    return diff > 0 ? (uint32_t)diff : 0u;
+}
+
 struct Rect {
     int x, y, w, h;
     bool hit(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
@@ -486,7 +496,9 @@ void make_canvas() {
     }
 
     canvas.setColorDepth(lgfx::color_depth_t::rgb565_nonswapped);   // the panel's own format
-    if (!s_ppa) {
+    static bool s_hw_tried = false;
+    if (!s_hw_tried) {
+        s_hw_tried = true;
         auto *panel = static_cast<lgfx::Panel_DSI *>(M5.Display.getPanel());
         s_fb = panel ? (uint16_t *)panel->config_detail().buffer : nullptr;
         size_t len = (size_t)W * H * 2;
@@ -501,6 +513,12 @@ void make_canvas() {
         if (ok) {
             canvas.setBuffer(s_buf[0], W, H);
             s_hw_push = check_hw_push();
+        }
+        if (!s_hw_push) {
+            canvas.deleteSprite();
+            if (s_ppa_fill) { ppa_unregister_client(s_ppa_fill); s_ppa_fill = nullptr; }
+            if (s_ppa) { ppa_unregister_client(s_ppa); s_ppa = nullptr; }
+            for (auto &b : s_buf) { heap_caps_free(b); b = nullptr; }
         }
     }
     if (s_hw_push) {
@@ -641,6 +659,7 @@ void draw_header(const char *title) {
 
 // ---------------------------------------------------------------- radio update
 bool s_confirm = false;
+bool s_radio_panel_dismissed = false;
 
 void radio_update_panel() {
     int x = P ? 24 : 60, y = 110 + Y0, w = W - 2 * x;
@@ -665,10 +684,15 @@ void radio_update_panel() {
             else s_confirm = true;
             s_tap = false;
         }
+        Rect side = P ? Rect{tx, H - 270, 220, 80} : Rect{tx + 560, H - 170, 220, 80};
         if (s_confirm) {
-            Rect no = P ? Rect{tx, H - 270, 220, 80} : Rect{tx + 560, H - 170, 220, 80};
-            button(no, "Cancel");
-            if (tapped(no)) { s_confirm = false; s_tap = false; }
+            button(side, "Cancel");
+            hot(side, K_ESC);
+            if (tapped(side)) { s_confirm = false; s_tap = false; }
+        } else {
+            button(side, "Dismiss");
+            hot(side, K_ESC);
+            if (tapped(side)) { s_radio_panel_dismissed = true; s_tap = false; }
         }
         return;
     }
@@ -690,6 +714,17 @@ void radio_update_panel() {
         text("Keep the Tab5 switched on.", tx, by + 90, &fonts::FreeSansBold12pt7b, WARN);
     if (st == RadioUpdate::Done)
         text("Restarting the app to start Bluetooth...", tx, by + 90, &fonts::FreeSans12pt7b, MUTED);
+    if (st == RadioUpdate::Failed) {
+        Rect back{tx, by + 90, 220, 70};
+        button(back, "Dismiss");
+        hot(back, K_ESC);
+        if (tapped(back)) {
+            radio_update_dismiss();
+            s_confirm = false;
+            if (ble_state() == BleState::ControllerFailed) s_radio_panel_dismissed = true;
+            s_tap = false;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- phone bands
@@ -836,9 +871,10 @@ void screen_phone() {
     int gy = my + mh + 44, gh = H - gy - 30, gx = mx, gw = mw;
     canvas.fillRoundRect(gx, gy, gw, gh, 12, PANEL);
     sdr_samples(s_samples, t - 30000);
+    t = now_ms();
     float lo = b.floor_db - 3, span = 46;
     for (const auto &sm : s_samples) {
-        float age = (t - sm.t_ms) / 30000.0f;
+        float age = elapsed_ms(t, sm.t_ms) / 30000.0f;
         if (age > 1) continue;
         float k = std::clamp((sm.rssi - lo) / span, 0.0f, 1.0f);
         int xx = gx + gw - 12 - (int)(age * (gw - 24));
@@ -867,16 +903,17 @@ void open_finder(const DeviceView &d) {
     DeviceView shown = d;
     Saved *sv = saved_find(d);
     if (sv && sv->name[0]) snprintf(shown.label, sizeof shown.label, "%s", sv->name);
-    // AirPods and Find My items near their owner keep changing address, so
+    // AirPods keep changing address while broadcasting their model id, so
     // those are followed by type. Everything else is followed by address.
-    bool by_type = d.kind == Kind::AirPods || (d.kind == Kind::FindMy && !d.away);
+    bool by_type = d.kind == Kind::AirPods;
     target_set(shown, by_type);
     s_screen = Screen::Finder;
     s_next_beep = 0;
 }
 
 bool list_shows_radio_panel() {
-    return ble_state() == BleState::ControllerFailed || radio_update_state() != RadioUpdate::Idle;
+    if (radio_update_state() != RadioUpdate::Idle) return true;
+    return ble_state() == BleState::ControllerFailed && !s_radio_panel_dismissed;
 }
 
 void screen_list() {
@@ -917,6 +954,8 @@ void screen_list() {
                      (unsigned long)wifi_scans_done());
         else if (wifi_state() == WifiState::Failed)
             snprintf(ws, sizeof ws, "Wi-Fi didn't start on the radio chip (error %d)", wifi_error());
+        else if (wifi_state() == WifiState::Paused)
+            snprintf(ws, sizeof ws, "Wi-Fi scanning is off");
         else
             snprintf(ws, sizeof ws, "%s...", wifi_state_text());
         text(ws, fx, fy, &fonts::FreeSans12pt7b,
@@ -1108,9 +1147,10 @@ struct Reading {
     uint32_t last_ms = 0;
 };
 
-Reading read_target(uint32_t t) {
+Reading read_target(uint32_t &t) {
     Reading r;
     target_samples(s_samples, t - 30000);
+    t = now_ms();
     r.now = median_rssi(s_samples, t - 1500, t);
     r.before = median_rssi(s_samples, t - 6000, t - 3000);
     if (!s_samples.empty()) r.last_ms = s_samples.back().t_ms;
@@ -1162,7 +1202,7 @@ void screen_finder() {
 
     int y0 = 176 + Y0;
     bool lost = isnan(r.now);
-    uint32_t since = r.last_ms ? (t - r.last_ms) / 1000 : 0;
+    uint32_t since = r.last_ms ? elapsed_ms(t, r.last_ms) / 1000 : 0;
 
     // Big number + description.
     char big[24];
@@ -1232,7 +1272,7 @@ void screen_finder() {
         text(l, gx + 12, yy - 2, &fonts::Font0, MUTED, bottom_left, 1.5f);
     }
     for (const auto &s : s_samples) {
-        float age = (t - s.t_ms) / 30000.0f;
+        float age = elapsed_ms(t, s.t_ms) / 30000.0f;
         if (age > 1) continue;
         int xx = gx + gw - 12 - (int)(age * (gw - 24));
         int yy = gy + gh - (int)((std::clamp((float)s.rssi, -100.0f, -30.0f) + 100) * gh / 70.0f);
@@ -1305,6 +1345,8 @@ void update_heading() {
     M5.Imu.update();
     float gx, gy, gz, ax, ay, az;
     if (!M5.Imu.getGyro(&gx, &gy, &gz) || !M5.Imu.getAccel(&ax, &ay, &az)) return;
+    if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz) ||
+        !std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az)) return;
 
     // Is the Tab5 being carried around? Shaking of ~0.1 g or turning of
     // ~40 deg/s counts. The total feeds the tracker-following alert.
@@ -1335,9 +1377,12 @@ void update_heading() {
     if (an < 0.3f || dt <= 0 || dt > 0.25f) return;
     // Accelerometer points "up"; spin about that axis is turning left/right.
     float yaw_rate = (gx * ax + gy * ay + gz * az) / an;   // deg/s, + = turning left
-    s_heading -= yaw_rate * dt;                              // + = turning right
-    while (s_heading < 0) s_heading += 360;
-    while (s_heading >= 360) s_heading -= 360;
+    if (!std::isfinite(yaw_rate)) return;
+    float h = s_heading - yaw_rate * dt;                     // + = turning right
+    if (!std::isfinite(h)) h = 0.0f;
+    h = fmodf(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    s_heading = h;
 }
 
 void screen_sweep() {
@@ -1356,8 +1401,8 @@ void screen_sweep() {
 
     // Record the signal into the bin we're facing.
     float cur = median_rssi(s_samples, t - 900, t);
-    if (!s_calibrating && !isnan(cur)) {
-        int b = ((int)(s_heading / (360.0f / kBins))) % kBins;
+    if (!s_calibrating && std::isfinite(cur) && std::isfinite(s_heading)) {
+        int b = std::clamp((int)floorf(s_heading / (360.0f / kBins)), 0, kBins - 1);
         s_bin[b] = s_bin_set[b] ? s_bin[b] * 0.6f + cur * 0.4f : cur;
         s_bin_set[b] = true;
     }
@@ -1410,9 +1455,8 @@ void screen_sweep() {
         text(line, px, 350 + pb, &fonts::FreeSansBold12pt7b, filled == kBins ? GOOD : TEXT);
 
         if (best >= 0 && filled >= 6) {
-            float rel = best * 10.0f + 5.0f - s_heading;
-            while (rel > 180) rel -= 360;
-            while (rel < -180) rel += 360;
+            float rel = fmodf(best * 10.0f + 5.0f - s_heading + 540.0f, 360.0f) - 180.0f;
+            if (rel < -180.0f) rel += 360.0f;
             if (fabsf(rel) <= 15) snprintf(line, sizeof line, "Strongest: straight ahead");
             else snprintf(line, sizeof line, "Strongest: %.0f deg to your %s", fabsf(rel),
                           rel > 0 ? "right" : "left");
@@ -1637,27 +1681,31 @@ bool tool_row(int i, const char *title, const char *desc, const char *btn, bool 
 // The M5Launcher is the "factory" app; this app sits in an OTA slot next to it.
 bool launcher_installed() {
     static int have = -1;
-    if (have < 0)
-        have = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr) &&
-               esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+    if (have < 0) {
+        const esp_partition_t *factory =
+            esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+        esp_app_desc_t desc;
+        have = (factory && esp_ota_get_partition_description(factory, &desc) == ESP_OK) ? 1 : 0;
+    }
     return have == 1;
 }
 
-// Leaves this app and starts the Launcher: with the boot selection cleared,
-// the bootloader starts the factory app. The Launcher sets the selection
-// again when an app is started from its list.
+// Leaves this app and starts the Launcher by selecting the validated factory
+// partition as the boot target.
 void go_to_launcher() {
-    const esp_partition_t *ota =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
-    if (!ota) return;
+    const esp_partition_t *factory =
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+    esp_app_desc_t desc;
+    if (!factory || esp_ota_get_partition_description(factory, &desc) != ESP_OK) return;
     sdlog_stop();                           // finish the log file cleanly
     save_settings();
-    if (esp_partition_erase_range(ota, 0, ota->size) != ESP_OK) return;
+    if (esp_ota_set_boot_partition(factory) != ESP_OK) return;
     M5.Display.setBrightness(0);
     esp_restart();
 }
 
 void screen_tools() {
+    const bool had_tap = s_tap;
     draw_header("Signal Finder & Analyzer");
     const bool lnch = launcher_installed();
     Rect back{24, 92 + Y0, (P && lnch) ? 100 : 150, 56};
@@ -1678,7 +1726,7 @@ void screen_tools() {
             s_tap = false;
             if (!s_launcher_confirm) s_launcher_confirm = true;
             else { go_to_launcher(); s_launcher_confirm = false; }
-        } else if (s_tap) {
+        } else if (had_tap) {
             s_launcher_confirm = false;     // any other tap cancels
         }
     }
@@ -1711,7 +1759,7 @@ void screen_tools() {
             M5.Display.setBrightness(s_brightness);
             s_off_confirm = false;
         }
-    } else if (s_tap) {
+    } else if (had_tap) {
         s_off_confirm = false;              // any other tap cancels
     }
 
@@ -1765,6 +1813,8 @@ void screen_tools() {
     if (tool_row(8, "Saved devices", d, s_forget_confirm ? "Confirm" : "Forget all", s_forget_confirm)) {
         if (s_forget_confirm) { saved_clear(); s_forget_confirm = false; }
         else if (saved_count()) s_forget_confirm = true;
+    } else if (had_tap) {
+        s_forget_confirm = false;           // any other tap cancels
     }
 
     if (tool_row(9, "Screen", "Quarter turn each tap: wide, tall, and both upside-down.", "Rotate", false)) {
@@ -1857,7 +1907,7 @@ void screen_history() {
         canvas.fillRoundRect(r.x, r.y, r.w, r.h, 12, PANEL);
         canvas.fillRoundRect(r.x, r.y, 8, r.h, 4, col);
         char when[40];
-        uint32_t mins = (t - a.at_ms) / 60000;
+        uint32_t mins = elapsed_ms(t, a.at_ms) / 60000;
         if (a.clock[0]) snprintf(when, sizeof when, "%s", a.clock);
         else if (mins < 1) snprintf(when, sizeof when, "just now");
         else if (mins < 120) snprintf(when, sizeof when, "%lu min ago", (unsigned long)mins);
@@ -1913,19 +1963,32 @@ Rect vol_button() { Rect a, b, c; header_buttons(a, b, c); return b; }
 Rect vol_panel()  { return P ? Rect{24, 146, W - 48, 156} : Rect{W - 566, 82, 546, 156}; }
 constexpr int kVolTrackInset = 36, kVolTrackRight = 120;
 
+void flush_vol_save() {
+    if (!s_vol_dirty) return;
+    save_settings();
+    if (s_volume) M5.Speaker.tone(1400, 70);        // hear the new level
+    s_vol_dirty = false;
+    s_vol_save_at = 0;
+}
+
 void vol_input() {
     bool has_header = s_screen != Screen::Glow && s_screen != Screen::Rename;
     if (!has_header) s_vol_open = false;
-    if (!s_vol_open) { s_vol_dirty = false; return; }
+    if (!s_vol_open) { flush_vol_save(); return; }
     Rect p = vol_panel();
     int tx0 = p.x + kVolTrackInset, tw = p.w - kVolTrackInset - kVolTrackRight;
     if (s_key) {                                        // keyboard: Left/Right change it, Enter or Esc closes
         if (s_key == K_LEFT || s_key == K_RIGHT) {
-            s_volume = (uint8_t)std::clamp((int)s_volume + (s_key == K_RIGHT ? 5 : -5), 0, 100);
-            apply_volume();
-            s_vol_dirty = true;
+            uint8_t nv = (uint8_t)std::clamp((int)s_volume + (s_key == K_RIGHT ? 5 : -5), 0, 100);
+            if (nv != s_volume) {
+                s_volume = nv;
+                apply_volume();
+                s_vol_dirty = true;
+                s_vol_save_at = now_ms() + 450;         // debounce NVS write during key repeat
+            }
         } else if (s_key == K_ESC || s_key == K_ENTER) {
             s_vol_open = false;
+            flush_vol_save();
         }
         s_key = 0;
     }
@@ -1937,15 +2000,14 @@ void vol_input() {
             s_volume = (uint8_t)v;
             apply_volume();
             s_vol_dirty = true;
+            s_vol_save_at = 0;
         }
     } else if (!s_down && s_vol_dirty) {
-        save_settings();
-        if (s_volume) M5.Speaker.tone(1400, 70);    // hear the new level
-        s_vol_dirty = false;
+        if (s_vol_save_at == 0 || (int32_t)(now_ms() - s_vol_save_at) >= 0) flush_vol_save();
     }
     if (s_tap) {
         if (p.hit(s_tx, s_ty)) s_tap = false;                       // used by the slider
-        else if (!vol_button().hit(s_tx, s_ty)) { s_vol_open = false; s_tap = false; }  // tap away closes
+        else if (!vol_button().hit(s_tx, s_ty)) { s_vol_open = false; flush_vol_save(); s_tap = false; }  // tap away closes
     }
 }
 
@@ -1971,7 +2033,7 @@ void vol_draw() {
 // ---------------------------------------------------------------- error report
 // What the app is doing right now, for the top of an error report.
 void save_report() {
-    char st[420];
+    char st[768];
     Target tg = target_get();
     snprintf(st, sizeof st,
              "Bluetooth:    %s (error %d)\n"
@@ -2001,10 +2063,18 @@ void report_input() {
     if (s_report == 1) {
         const int bw2 = P ? 300 : 260;
         Rect save{p.x + p.w - 2 * (bw2 + 16), p.y + p.h - 78, bw2, 60}, no{p.x + p.w - (bw2 + 16), p.y + p.h - 78, bw2, 60};
+        if (s_key == K_LEFT) s_report_sel = 0;
+        else if (s_key == K_RIGHT) s_report_sel = 1;
+        else {
+            hot(s_report_sel == 0 ? save : no, K_ENTER);
+            hot(no, K_ESC);
+        }
+        s_key = 0;                          // modal: block keyboard fall-through
         if (tapped(save)) save_report();
         else if (tapped(no)) { errlog_dismiss(); s_report = 0; }
-    } else if (s_tap || (int32_t)(now_ms() - s_report_until) >= 0) {
-        s_report = 0;                       // result message: any tap, or time, closes it
+    } else if (s_tap || s_key || (int32_t)(now_ms() - s_report_until) >= 0) {
+        s_report = 0;                       // result message: any tap, key, or time closes it
+        s_key = 0;
     }
     if (s_tap && p.hit(s_tx, s_ty)) s_tap = false;
 }
@@ -2026,8 +2096,8 @@ void report_draw() {
               p.x + 32, p.y + (P ? 106 : 68), p.w - 64, &fonts::FreeSans12pt7b, TEXT, 30);
     const int bw2 = P ? 300 : 260;
     Rect save{p.x + p.w - 2 * (bw2 + 16), p.y + p.h - 78, bw2, 60}, no{p.x + p.w - (bw2 + 16), p.y + p.h - 78, bw2, 60};
-    popup_button(save, "Save report", true);
-    popup_button(no, "Not now");
+    popup_button(save, "Save report", s_report_sel == 0);
+    popup_button(no, "Not now", s_report_sel == 1);
 }
 
 // ---------------------------------------------------------------- copy app to SD
@@ -2077,7 +2147,8 @@ void copy_rects(const Rect &p, Rect &opt, Rect &go, Rect &cancel) {
 }
 
 void copy_input() {
-    if (s_copy != 4) return;
+    if (s_copy == 0) return;
+    if (s_copy != 4) { s_tap = false; s_key = 0; return; }
     Rect p = copy_panel(), opt, go, cancel;
     copy_rects(p, opt, go, cancel);
     hot(go, K_ENTER);
@@ -2133,15 +2204,27 @@ Rect alert_panel() { return P ? Rect{24, H - 290, W - 48, 266} : Rect{40, H - 23
 void alert_input() {
     const Alert &a = alerts_current();
     if (!a.active) return;
+    if (s_alert_seen != a.since_ms) { s_alert_seen = a.since_ms; s_alert_sel = 0; }
     Rect p = alert_panel();
     const int abw = P ? 200 : 216, astep = abw + 16;
     Rect find{p.x + p.w - 3 * astep, p.y + p.h - 78, abw, 60}, mine{p.x + p.w - 2 * astep, p.y + p.h - 78, abw, 60},
          no{p.x + p.w - astep, p.y + p.h - 78, abw, 60};
+    const bool has_mine = a.type == AlertType::Tracker;
+    const int max_sel = has_mine ? 2 : 1;
+    s_alert_sel = std::clamp(s_alert_sel, 0, max_sel);
+    if (s_key == K_LEFT) s_alert_sel = std::max(0, s_alert_sel - 1);
+    else if (s_key == K_RIGHT) s_alert_sel = std::min(max_sel, s_alert_sel + 1);
+    else {
+        const Rect &sel_rect = s_alert_sel == 0 ? find : (has_mine && s_alert_sel == 1) ? mine : no;
+        hot(sel_rect, K_ENTER);
+        hot(no, K_ESC);
+    }
+    s_key = 0;                          // block keyboard fall-through while alert is active
     if (tapped(find)) {
         DeviceView d = a.dev;
         alerts_dismiss();
         open_finder(d);
-    } else if (a.type == AlertType::Tracker && tapped(mine)) {
+    } else if (has_mine && tapped(mine)) {
         alerts_ignore_device();
     } else if (tapped(no)) {
         alerts_dismiss();
@@ -2162,9 +2245,10 @@ void alert_draw() {
     const int abw = P ? 200 : 216, astep = abw + 16;
     Rect find{p.x + p.w - 3 * astep, p.y + p.h - 78, abw, 60}, mine{p.x + p.w - 2 * astep, p.y + p.h - 78, abw, 60},
          no{p.x + p.w - astep, p.y + p.h - 78, abw, 60};
-    popup_button(find, "Find it", true);
-    if (a.type == AlertType::Tracker) popup_button(mine, "It's mine");
-    popup_button(no, "Dismiss");
+    const bool has_mine = a.type == AlertType::Tracker;
+    popup_button(find, "Find it", s_alert_sel == 0);
+    if (has_mine) popup_button(mine, "It's mine", s_alert_sel == 1);
+    popup_button(no, "Dismiss", s_alert_sel == (has_mine ? 2 : 1));
 }
 
 // Alarm sound: two-tone for trackers and left-behind (20 s), a short chirp for new devices.
@@ -2172,7 +2256,7 @@ void alert_sound() {
     const Alert &a = alerts_current();
     if (!a.active) return;
     static uint32_t next = 0;
-    uint32_t t = now_ms(), el = t - a.since_ms;
+    uint32_t t = now_ms(), el = elapsed_ms(t, a.since_ms);
     uint32_t limit = a.type == AlertType::NewDevice ? 900 : 20000;
     if (s_volume && el < limit && (int32_t)(t - next) >= 0) {
         M5.Speaker.tone((el / 450) % 2 ? 1300 : 1900, 160);
@@ -2212,12 +2296,14 @@ void ui_loop_once() {
     update_heading();
 
     // Only scan Wi-Fi when it's being looked at - it takes radio time from Bluetooth.
+    RadioUpdate upd = radio_update_state();
+    bool updating_radio = upd == RadioUpdate::Running || upd == RadioUpdate::Done;
     Target tg = target_get();
     bool wifi_view = (s_screen == Screen::List && s_wifi_section) || s_screen == Screen::Channels ||
                      (tg.active && tg.wifi_channel);
-    wifi_set_wanted(s_scan_on && wifi_view);
+    wifi_set_wanted(!updating_radio && s_scan_on && wifi_view);
     // The RTL-SDR only runs while the Phone section or a phone band is on screen.
-    sdr_set_wanted(s_scan_on && ((s_screen == Screen::List && s_phone_section) || s_screen == Screen::Phone));
+    sdr_set_wanted(!updating_radio && s_scan_on && ((s_screen == Screen::List && s_phone_section) || s_screen == Screen::Phone));
     sdr_set_focus(s_screen == Screen::Phone ? s_phone_band : -1);
     if (sdr_wants_power_cycle()) sdr_power_cycle();     // I2C belongs to this task
     int ux = 0, uy = 0, usb_key = 0;
@@ -2269,7 +2355,7 @@ void ui_loop_once() {
         for (int i = 0; i < s_nav_prev_n; ++i) there = there || s_nav_prev[i].hit(s_foc_x, s_foc_y);
         s_foc_on = there;
     }
-    if (s_key >= K_UP && s_key <= K_RIGHT && !s_vol_open && s_copy == 0) {
+    if (s_key >= K_UP && s_key <= K_RIGHT && !s_vol_open && s_copy == 0 && s_report == 0 && !alerts_current().active) {
         const bool list = s_screen == Screen::List;
         if (s_foc_on) {
             if (nav_move(s_foc_x, s_foc_y, s_key)) s_key = 0;
@@ -2293,7 +2379,8 @@ void ui_loop_once() {
     }
 
     alerts_tick();
-    sdlog_tick();
+    if (updating_radio) sdlog_stop();
+    else sdlog_tick();
     if (locked) s_vol_open = false;
     else { copy_input(); report_input(); alert_input(); vol_input(); }
 
@@ -2364,7 +2451,7 @@ void ui_loop_once() {
     static int64_t worst = 0;
     worst = std::max(worst, t3 - t0);
     if (t3 - last > 3000000) {
-        ESP_LOGI("finder_ui", "%d frames in 3 s: input %lld ms, draw %lld ms, hand-off %lld ms per frame, longest %lld ms; moving %.0f s (activity %.2f)",
+        ESP_LOGD("finder_ui", "%d frames in 3 s: input %lld ms, draw %lld ms, hand-off %lld ms per frame, longest %lld ms; moving %.0f s (activity %.2f)",
                  frames, a_in / frames / 1000, a_draw / frames / 1000, a_push / frames / 1000, worst / 1000,
                  s_motion_s, s_activity);
         a_in = a_draw = a_push = 0; frames = 0; last = t3; worst = 0;

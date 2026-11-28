@@ -35,6 +35,7 @@ const AlertRecord &alerts_history_at(size_t i);     // 0 = most recent
 
 void alerts_init();                 // loads settings
 void alerts_tick();                 // call every frame; does its work about once a second
+void alerts_reset_saved_watches();  // clears left-behind runtime tracking (e.g. after saved_clear)
 
 const Alert &alerts_current();
 void alerts_dismiss();
