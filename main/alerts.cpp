@@ -45,9 +45,24 @@ KeySet s_tracker_alerted;       // trackers already alerted for
 KeySet s_known;                 // new-device watch: what counts as normal
 bool   s_watch = false;
 
-// Left-behind state, one per saved slot.
-bool s_heard[kMaxSaved];
-bool s_alarmed[kMaxSaved];
+// Left-behind runtime state keyed by device identity (not saved-array index,
+// since saved_store() compacts slots in place).
+struct WatchState {
+    uint8_t  addr[6];
+    uint8_t  addr_type;
+    uint32_t sig;
+    bool     by_sig;
+    bool     heard;
+    bool     alarmed;
+};
+std::vector<WatchState> s_watch_state;
+
+bool same_watch(const WatchState &w, const Saved &s) {
+    bool by_sig = (s.flags & kSavedBySig) != 0;
+    if (w.by_sig != by_sig) return false;
+    if (by_sig) return w.sig == s.sig;
+    return w.addr_type == s.addr_type && memcmp(w.addr, s.addr, 6) == 0;
+}
 
 uint32_t fnv(const void *data, size_t n, uint32_t h = 2166136261u) {
     const uint8_t *p = (const uint8_t *)data;
@@ -101,7 +116,7 @@ const char *shown_name(const DeviceView &d) {
 void check_trackers() {
     for (const auto &d : s_list) {
         if (!is_tracker(d) || d.age_ms > 60000) continue;
-        if (d.seen_ms < kFollowMs || d.moved_s < kFollowMovedS) continue;
+        if (d.seen_ms < kFollowMs || d.moved_s < kFollowMovedS || d.streak_pings < 5) continue;
         uint32_t k = addr_key(d);
         if (s_tracker_alerted.has(k)) continue;
         Saved *s = saved_find(d);
@@ -129,21 +144,52 @@ void check_new() {
 }
 
 void check_left_behind() {
+    // Drop state for any device that was unwatched, removed, or compacted away.
+    for (size_t j = 0; j < s_watch_state.size(); ) {
+        bool active = false;
+        for (size_t i = 0; i < saved_count(); ++i) {
+            Saved *s = saved_at(i);
+            if ((s->flags & kSavedWatch) && same_watch(s_watch_state[j], *s)) {
+                active = true;
+                break;
+            }
+        }
+        if (!active) s_watch_state.erase(s_watch_state.begin() + j);
+        else ++j;
+    }
+
     for (size_t i = 0; i < saved_count() && i < kMaxSaved; ++i) {
         Saved *s = saved_at(i);
-        if (!(s->flags & kSavedWatch)) { s_heard[i] = s_alarmed[i] = false; continue; }
-        uint32_t age = devices_age_of(s->addr, s->addr_type, s->sig, (s->flags & kSavedBySig) != 0);
-        if (age < 10000) { s_heard[i] = true; s_alarmed[i] = false; continue; }
-        if (!s_heard[i] || s_alarmed[i] || age < kGoneMs) continue;
-        s_alarmed[i] = true;
+        if (!(s->flags & kSavedWatch)) continue;
+        WatchState *ws = nullptr;
+        for (auto &w : s_watch_state) {
+            if (same_watch(w, *s)) { ws = &w; break; }
+        }
+        if (!ws) {
+            WatchState nw{};
+            memcpy(nw.addr, s->addr, 6);
+            nw.addr_type = s->addr_type;
+            nw.sig = s->sig;
+            nw.by_sig = (s->flags & kSavedBySig) != 0;
+            s_watch_state.push_back(nw);
+            ws = &s_watch_state.back();
+        }
+        uint32_t age = devices_age_of(s->addr, s->addr_type, s->sig, ws->by_sig);
+        if (age < 10000) { ws->heard = true; ws->alarmed = false; continue; }
+        if (!ws->heard || ws->alarmed || age < kGoneMs) continue;
+        ws->alarmed = true;
         DeviceView d{};
-        memcpy(d.addr, s->addr, 6);
-        d.addr_type = s->addr_type;
-        d.sig = s->sig;
-        d.kind = (s->flags & kSavedBySig) ? Kind::AirPods : Kind::Named;
-        snprintf(d.label, sizeof d.label, "%s", s->name[0] ? s->name : "Your device");
+        if (!devices_find(s->addr, s->addr_type, s->sig, ws->by_sig, d)) {
+            memcpy(d.addr, s->addr, 6);
+            d.addr_type = s->addr_type;
+            d.sig = s->sig;
+            d.kind = ws->by_sig ? Kind::AirPods : Kind::Named;
+            d.stable_addr = s->addr_type != 1 || (s->addr[5] & 0xC0) == 0xC0;
+            snprintf(d.label, sizeof d.label, "%s", s->name[0] ? s->name : "Your device");
+        }
+        const char *display_name = s->name[0] ? s->name : d.label;
         char line[112];
-        snprintf(line, sizeof line, "%s hasn't been heard for a minute. Did you leave it behind?", d.label);
+        snprintf(line, sizeof line, "%s hasn't been heard for a minute. Did you leave it behind?", display_name);
         raise(AlertType::LeftBehind, d, "Out of range", line);
         return;
     }
@@ -160,6 +206,10 @@ void alerts_init() {
     uint8_t v;
     if (nvs_get_u8(h, "trk", &v) == ESP_OK) s_tracker_on = v != 0;
     nvs_close(h);
+}
+
+void alerts_reset_saved_watches() {
+    s_watch_state.clear();
 }
 
 void alerts_tick() {

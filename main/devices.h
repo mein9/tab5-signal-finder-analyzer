@@ -40,8 +40,9 @@ struct DeviceView {
     uint32_t count;
     uint8_t  channel;       // Wi-Fi only
     char     name[32];      // broadcast name / SSID, empty if none
-    uint32_t seen_ms;       // how long ago it was first heard
+    uint32_t seen_ms;       // how long ago it was first heard in the current streak
     uint32_t moved_s;       // seconds this Tab5 has been moving since then
+    uint32_t streak_pings;  // distinct >=15 s sighting intervals in the current streak
     bool     away;          // Find My item separated from its owner
     bool     stable_addr;   // address does not rotate (public or static)
 };
@@ -56,8 +57,16 @@ struct Target {
     bool     by_sig = false;    // follow every device sharing `sig` (address rotation)
     uint32_t sig = 0;
     uint8_t  addr[6] = {0};
+    uint8_t  addr_type = 0;
     uint8_t  wifi_channel = 0;  // non-zero: target is a Wi-Fi network on this channel
     char     label[48] = {0};
+};
+
+struct ProtectedDevice {
+    uint8_t  addr[6];
+    uint8_t  addr_type;
+    uint32_t sig;
+    bool     by_sig;
 };
 
 void devices_init();
@@ -76,6 +85,12 @@ void devices_snapshot(std::vector<DeviceView> &out, Filter filter, uint32_t max_
 // Milliseconds since a device was last heard, or UINT32_MAX if it is not in
 // the table. With `by_sig`, matches any device sharing `sig`.
 uint32_t devices_age_of(const uint8_t addr[6], uint8_t addr_type, uint32_t sig, bool by_sig);
+
+// Looks up the most recently heard matching device in the table, regardless of age.
+bool devices_find(const uint8_t addr[6], uint8_t addr_type, uint32_t sig, bool by_sig, DeviceView &out);
+
+// Devices (e.g. watched/pinned) to avoid evicting when the 256-slot table is full.
+void devices_set_protected(const ProtectedDevice *list, size_t n);
 
 // Total seconds the Tab5 has spent moving (from the motion sensor). Stored
 // with each new device so "has this followed me?" can be answered later.

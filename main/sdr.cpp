@@ -73,6 +73,11 @@ struct Lock {
     ~Lock() { xSemaphoreGive(s_lock); }
 };
 
+inline uint32_t elapsed_ms(uint32_t now, uint32_t then) {
+    int32_t diff = (int32_t)(now - then);
+    return diff > 0 ? (uint32_t)diff : 0u;
+}
+
 void set_status(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -170,8 +175,8 @@ bool sweep_band(size_t b, uint32_t around_hz = 0) {
         any = true;
         if (db > best) { best = db; best_hz = hz; }
     }
-    uint32_t t = now_ms();
     Lock lock;
+    uint32_t t = now_ms();
     BandLive &l = s_live[b];
     if (!around_hz) l.in_range = any;
     if (!any) return true;
@@ -205,6 +210,7 @@ void sdr_task(void *) {
     cfg.delivery_mode = ESP_RTL_SDR_DELIVERY_READ;
     esp_err_t err = s_buf ? esp_rtl_sdr_install(&cfg, &s_sdr) : ESP_ERR_NO_MEM;
     if (err != ESP_OK) {
+        if (s_buf) { heap_caps_free(s_buf); s_buf = nullptr; }
         set_status("USB didn't start (%s)", esp_rtl_sdr_err_to_name(err));
         ESP_LOGE(TAG, "install: %s", esp_rtl_sdr_err_to_name(err));
         s_state = SdrState::Failed;
@@ -316,9 +322,9 @@ void sdr_task(void *) {
         }
         s_state = SdrState::Running;
         set_status("Receiving with blog_v4_r828d");
-        uint32_t t = now_ms();
         {
             Lock lock;
+            uint32_t t = now_ms();
             snprintf(s_dongle, sizeof s_dongle, "blog_v4_r828d");
             for (size_t b = 0; b < kNumBands; ++b) {
                 BandLive &l = s_live[b];
@@ -425,8 +431,8 @@ size_t sdr_band_count() { return kNumBands; }
 SdrBand sdr_band(size_t i) {
     SdrBand b{};
     if (i >= kNumBands) return b;
-    uint32_t t = now_ms();
     Lock lock;
+    uint32_t t = now_ms();
     const BandLive &l = s_live[i];
     b.name = kBands[i].name;
     b.detail = kBands[i].detail;
@@ -436,7 +442,7 @@ SdrBand sdr_band(size_t i) {
     b.level_db = l.level;
     b.floor_db = l.floor;
     b.peak_hz = l.peak_hz;
-    b.age_ms = t - l.at_ms;
+    b.age_ms = l.valid ? elapsed_ms(t, l.at_ms) : 0u;
     b.valid = l.valid;
     return b;
 }
