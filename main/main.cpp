@@ -107,7 +107,10 @@ static uint8_t record_start() {
 // Tab5 was switched on (hand over).
 static void hand_over_to_launcher_on_power_on(uint8_t launcher_init) {
     const int reason = (int)esp_rom_get_reset_reason(0);
+    // Some Tab5 units report reset code 7 on cold power-on; allow handover only
+    // when .noinit did NOT survive (true cold boot, never a warm watchdog crash).
     const bool power_on = reason == 1 /* power-on */ ||
+                          (reason == 7 && !errlog_warm_boot()) ||
                           (HANDOVER_TEST && reason == 23 /* USB restart */);
     if (!power_on || launcher_init != 0 || errlog_crashed()) return;
 

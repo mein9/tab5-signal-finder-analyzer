@@ -39,6 +39,7 @@ __NOINIT_ATTR Ring s_ring;
 
 char     *s_prev = nullptr;         // log of the run before this one
 size_t    s_prev_len = 0;
+bool      s_warm_boot = false;
 bool      s_crashed = false;
 char      s_crash_text[64] = "";
 char      s_message[112] = "";
@@ -121,6 +122,7 @@ void next_name(char *out, size_t n, const char *prefix, const char *ext) {
 void errlog_init() {
     esp_reset_reason_t why = esp_reset_reason();
     bool survived = s_ring.magic == kMagic && s_ring.head < kRing && s_ring.used <= kRing;
+    s_warm_boot = survived;
     if (survived && s_ring.used) {
         s_prev = (char *)heap_caps_malloc(kRing, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_prev) s_prev = (char *)malloc(kRing);
@@ -132,7 +134,10 @@ void errlog_init() {
     s_orig_vprintf = esp_log_set_vprintf(log_hook);
 
     // A crash: the chip says so, or a crash dump is waiting in flash.
-    bool crash_reset = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT;
+    // Note: some Tab5 units report code 7 (TG0WDT) on cold power-on; only count
+    // that as a crash when .noinit survived or a core dump is in flash.
+    bool crash_reset = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT ||
+                       ((int)esp_rom_get_reset_reason(0) == 7 && survived);
     s_crashed = crash_reset || core_dump_present();
     if (s_crashed)
         snprintf(s_crash_text, sizeof s_crash_text, "The app stopped unexpectedly last time");
@@ -141,6 +146,7 @@ void errlog_init() {
 }
 
 bool errlog_crashed() { return s_crashed; }
+bool errlog_warm_boot() { return s_warm_boot; }
 const char *errlog_crash_text() { return s_crash_text; }
 const char *errlog_message() { return s_message; }
 

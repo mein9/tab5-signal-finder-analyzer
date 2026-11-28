@@ -15,6 +15,8 @@ void errlog_init();
 
 // True if the previous run ended in a crash that hasn't been reported or dismissed.
 bool errlog_crashed();
+// True if .noinit memory survived from a prior run (warm reset / watchdog crash, not cold power-on).
+bool errlog_warm_boot();
 const char *errlog_crash_text();        // one line, e.g. "The app crashed (panic)"
 
 // Writes a report to the SD card. `status` is extra text from the caller
