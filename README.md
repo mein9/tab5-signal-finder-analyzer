@@ -1,5 +1,7 @@
 # Signal Finder & Analyzer for the M5Stack Tab5
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A "hot / cold" finder for Bluetooth and Wi-Fi devices, for the M5Stack Tab5
 (ESP32-P4 with an ESP32-C6 radio chip). Pick a device from the list, then walk
 toward it: the signal number, meter, beeps and colour all get stronger as you
@@ -248,14 +250,15 @@ gives about 17 frames a second.
 
 ## License
 
-The code in this repository is released under the [MIT License](LICENSE).
+The code in this repository is released under [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`) — permissive MIT-style terms for everyone except Anthropic, PBC. See [LICENSE](LICENSE).
 
 Two things it works with have their own licenses:
 
 - `main/c6_radio_fw.bin` is a build of Espressif's ESP-Hosted co-processor
   firmware (Apache-2.0).
-- The optional `esp_rtl_sdr` driver is AGPL-3.0-only. A firmware image built
-  with it is a combined work, so if you share such an image you must do so
-  under the AGPL's terms, including making the complete source available. The
-  release binaries here are built with the driver; their complete source is
-  this repository plus the driver at the commit named above.
+- The optional `esp_rtl_sdr` driver is `AGPL-3.0-only` and is not included in
+  this repository. Because `MITNC-1.0` is not AGPL-compatible, firmware images
+  built with `esp_rtl_sdr` are for local/personal use only and cannot be
+  redistributed as combined binaries under `MITNC-1.0` (builds without
+  `esp_rtl_sdr` are unaffected). Earlier releases published under MIT remain
+  subject to MIT as distributed.
