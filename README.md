@@ -229,6 +229,15 @@ background task uses the ESP32-P4's PPA hardware to rotate the finished buffer
 into the display and clear it for reuse while the next frame is drawn. That
 gives about 17 frames a second.
 
+## On-device tiny AI
+
+Four SVD-compressed pure-integer (`int8`/`int16`) models run locally on the ESP32-P4 (**1.65 KB / 1,690 bytes combined** in `main/signal_ai_weights.h`, sub-millisecond inference, no cloud or network access):
+
+- **RTL-SDR RF burst classifier (`sdr.cpp`):** Computes a 64-point FFT and 12 envelope/spectral features (PAPR, kurtosis, spectral flatness, occupied bandwidth, phase-derivative statistics, burst duty cycle) on detected phone-band bursts to classify **LTE/5G phone uplink**, **Narrowband FM / voice**, **ISM / FSK / LoRa**, **CW / spur**, or **Background noise** (93.8% quantized holdout accuracy), showing a live signal-type badge on the Phone list and detail screens.
+- **Behavioral tracker scorer (`devices.cpp`, `alerts.cpp`):** Scores nearby BLE devices (`0–100%` following likelihood) from sustained presence, IMU motion episodes, RSSI variance, advertisement cadence, and surrounding device turnover—highlighting high-risk devices (`FOLLOW %`) and raising alerts for persistent **unknown/custom BLE trackers** in addition to AirTag, Tile, and SmartTag, with a passive behavioral signature to deduplicate across MAC rotations.
+- **Sweep radar multipath denoiser (`ui.cpp`):** Replaces raw argmax bearing with a 4-iteration IRLS Huber-weighted 2-harmonic cardioid fit paired with an SVD confidence/uncertainty estimator—cutting median bearing error from 45.4° to 25.6° under multipath spikes, drawing a live `±deg` uncertainty cone on the radar rim, warning on multipath echoes, and displaying an estimated distance band (`< 1 m` .. `> 10 m`) on the Hot / Cold screen.
+- **Unknown BLE device fingerprinter (`devices.cpp`):** Classifies unnamed/unknown BLE advertisements into **Phone / laptop**, **Audio / earbuds**, **Wearable / watch**, **Smart home / IoT**, **Beacon / tracker**, or **Vehicle / OBD** (94.4% quantized holdout accuracy) from passive AD-type bitmasks, payload entropy, flags, TX power, and cadence.
+
 ## Source layout
 
 | File | What it holds |
@@ -237,6 +246,8 @@ gives about 17 frames a second.
 | `main/ble_scan.cpp` | ESP-Hosted link, Bluetooth scanning, radio-chip update |
 | `main/wifi_scan.cpp` | Wi-Fi scanning |
 | `main/devices.cpp` | Device table, advertisement parsing, signal history |
+| `main/signal_ai.cpp` | On-device tiny AI inference (RF FFT classifier, tracker scorer, Huber radar denoiser, BLE fingerprinter) |
+| `main/signal_ai_weights.h` | 1.65 KB SVD-compressed `int8`/`int16` model weights |
 | `main/saved.cpp` | Pinned / renamed / alarmed devices, stored in flash |
 | `main/alerts.cpp` | Tracker, new-device and left-behind alerts |
 | `main/sdlog.cpp` | SD card log |

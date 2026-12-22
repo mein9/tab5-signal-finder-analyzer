@@ -115,17 +115,28 @@ const char *shown_name(const DeviceView &d) {
 
 void check_trackers() {
     for (const auto &d : s_list) {
-        if (!is_tracker(d) || d.age_ms > 60000) continue;
-        if (d.seen_ms < kFollowMs || d.moved_s < kFollowMovedS || d.streak_pings < 5) continue;
+        if (d.kind == Kind::WifiAP || d.age_ms > 60000) continue;
+        const bool known = is_tracker(d) && d.seen_ms >= kFollowMs && d.moved_s >= kFollowMovedS && d.streak_pings >= 5;
+        const bool ai_suspect = !known && d.follow_score >= 85 && d.seen_ms >= (8 * 60 * 1000) &&
+                                d.moved_s >= kFollowMovedS && d.streak_pings >= 8;
+        if (!known && !ai_suspect) continue;
         uint32_t k = addr_key(d);
         if (s_tracker_alerted.has(k)) continue;
+        if (d.behav_sig && s_tracker_alerted.has(d.behav_sig)) continue;
         Saved *s = saved_find(d);
         if (s && (s->flags & (kSavedIgnore | kSavedPin))) continue;      // one of yours
         s_tracker_alerted.add(k);
+        if (d.behav_sig) s_tracker_alerted.add(d.behav_sig);
         char line[112];
-        snprintf(line, sizeof line, "%s has been near you for %lu minutes while you were moving.",
-                 d.label, (unsigned long)(d.seen_ms / 60000));
-        raise(AlertType::Tracker, d, "A tracker may be travelling with you", line);
+        if (known) {
+            snprintf(line, sizeof line, "%s has been near you for %lu min while moving (AI %u%%).",
+                     d.label, (unsigned long)(d.seen_ms / 60000), (unsigned)d.follow_score);
+            raise(AlertType::Tracker, d, "A tracker may be travelling with you", line);
+        } else {
+            snprintf(line, sizeof line, "%s stayed near you for %lu min while moving (AI follow %u%%).",
+                     shown_name(d), (unsigned long)(d.seen_ms / 60000), (unsigned)d.follow_score);
+            raise(AlertType::Tracker, d, "An unknown device may be following you", line);
+        }
         return;
     }
 }

@@ -13,6 +13,7 @@ endif()
 idf_component_register(
     SRCS         "main.cpp" "kbd.cpp" "ble_scan.cpp" "devices.cpp" "ui.cpp" "wifi_scan.cpp"
                  "saved.cpp" "alerts.cpp" "sdlog.cpp" "clock.cpp" "sdr.cpp" "demo.cpp" "errlog.cpp" "selfcopy.cpp"
+                 "signal_ai.cpp"
     INCLUDE_DIRS "."
     REQUIRES     ${finder_sdr_requires} esp_driver_ppa esp_driver_gpio esp_driver_spi esp_driver_sdspi fatfs sdmmc
                  esp_hosted esp_wifi_remote esp_wifi esp_netif esp_event nvs_flash bt esp_timer app_update esp_partition espcoredump esp_app_format bootloader_support esp_driver_usb_serial_jtag

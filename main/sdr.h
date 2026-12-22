@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "devices.h"    // Sample
+#include "signal_ai.h"  // RfClass
 
 enum class SdrState : uint8_t {
     Off,            // not asked for yet
@@ -30,6 +31,8 @@ struct SdrBand {
     uint32_t    peak_hz;    // where the strongest slice was
     uint32_t    age_ms;     // since last measured
     bool        valid;      // measured at least once
+    signal_ai::RfClass rf_class; // AI burst modulation classification
+    uint8_t            rf_conf;  // 0..100% confidence
 };
 
 // Powers the USB-A port. Call once from the main task before other tasks use I2C.

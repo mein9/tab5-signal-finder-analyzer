@@ -40,6 +40,16 @@ struct Device {
     uint32_t streak_pings;
     uint32_t count;
     uint32_t motion0;      // s_motion_s when first heard in the current streak
+    uint32_t env_seen0;    // s_distinct_seen when current streak started (for env turnover)
+    float    rssi_var_ema; // smoothed (rssi - ema)^2
+    float    adv_int_ema;  // smoothed inter-advertisement interval (ms)
+    float    entropy_ema;  // smoothed advertisement payload entropy
+    uint8_t  ad_type_mask; // bitmask of BLE AD types seen
+    uint8_t  ad_len;       // latest raw AD length
+    uint8_t  mfg_len;      // latest manufacturer data length
+    int8_t   tx_power;     // advertised TX power, 127 = absent
+    bool     le_only;      // BLE Flags bit 0x04
+    uint32_t behav_sig;    // passive behavioral signature
 };
 
 constexpr float   kRankStep = 6.0f;   // dB a signal must change before its row moves
@@ -53,6 +63,7 @@ ProtectedDevice   s_prot[kMaxProtected];
 size_t            s_prot_n = 0;
 uint32_t          s_heard = 0;
 uint32_t          s_motion_s = 0;
+uint32_t          s_distinct_seen = 0;
 SemaphoreHandle_t s_lock;
 
 struct Lock {
@@ -115,6 +126,12 @@ struct Parsed {
     uint8_t  apple_type = 0;
     uint16_t model = 0;
     uint8_t  findmy_len = 0;
+    uint8_t  ad_type_mask = 0;
+    uint8_t  ad_len = 0;
+    uint8_t  mfg_len = 0;
+    int8_t   tx_power = 127;
+    bool     le_only = false;
+    float    entropy = 0.0f;
 };
 
 void parse_apple(const uint8_t *p, size_t n, Parsed &r) {
@@ -151,6 +168,8 @@ void bump(Parsed &r, Kind k, uint32_t sig = 0) {
 
 Parsed parse(const uint8_t *d, size_t n) {
     Parsed r;
+    r.ad_len = (uint8_t)std::min<size_t>(n, 255);
+    r.entropy = signal_ai::payload_entropy(d, n);
     size_t i = 0;
     while (i < n) {
         uint8_t l = d[i];
@@ -159,7 +178,22 @@ Parsed parse(const uint8_t *d, size_t n) {
         const uint8_t *p = d + i + 2;
         size_t pl = l - 1;
         switch (t) {
+        case 0x01:                                      // Flags
+            r.ad_type_mask |= 0x01;
+            if (pl >= 1 && (p[0] & 0x04)) r.le_only = true;
+            break;
+        case 0x06: case 0x07:                           // 128-bit service UUIDs
+            r.ad_type_mask |= 0x04;
+            break;
+        case 0x0A:                                      // TX Power Level
+            r.ad_type_mask |= 0x10;
+            if (pl >= 1) r.tx_power = (int8_t)p[0];
+            break;
+        case 0x19:                                      // Appearance
+            r.ad_type_mask |= 0x40;
+            break;
         case 0x08: case 0x09: {                         // short / complete name
+            r.ad_type_mask |= 0x08;
             size_t c = std::min(pl, sizeof(r.name) - 1);
             if (t == 0x09 || r.name[0] == 0) {
                 memcpy(r.name, p, c);
@@ -171,6 +205,8 @@ Parsed parse(const uint8_t *d, size_t n) {
             break;
         }
         case 0xFF:                                      // manufacturer data
+            r.ad_type_mask |= 0x80;
+            if (pl > r.mfg_len) r.mfg_len = (uint8_t)std::min<size_t>(pl, 255);
             if (pl >= 2) {
                 uint16_t co = (uint16_t)(p[0] | (p[1] << 8));
                 r.company = co;
@@ -181,6 +217,7 @@ Parsed parse(const uint8_t *d, size_t n) {
             break;
         case 0x02: case 0x03:                           // 16-bit service UUIDs
         case 0x16:                                      // 16-bit service data
+            r.ad_type_mask |= (t == 0x16) ? 0x20 : 0x02;
             for (size_t k = 0; k + 1 < pl; k += 2) {
                 uint16_t u = (uint16_t)(p[k] | (p[k + 1] << 8));
                 if (u == 0xFEED || u == 0xFEEC || u == 0xFD84) bump(r, Kind::Tile);
@@ -252,11 +289,20 @@ void describe(const Device &d, DeviceView &v) {
         break;
     }
     default:
-        snprintf(v.label, sizeof v.label, "Unnamed device");
-        if (d.company != 0xFFFF)
-            snprintf(v.detail, sizeof v.detail, "maker 0x%04X  |  %s", d.company, addr);
-        else
-            snprintf(v.detail, sizeof v.detail, "%s", addr);
+        if (v.ai_guess != signal_ai::BleGuess::None && v.ai_guess_conf >= 60) {
+            snprintf(v.label, sizeof v.label, "Likely %s", signal_ai::ble_guess_name(v.ai_guess));
+            if (d.company != 0xFFFF)
+                snprintf(v.detail, sizeof v.detail, "AI %u%%  |  maker 0x%04X  |  %s",
+                         (unsigned)v.ai_guess_conf, d.company, addr);
+            else
+                snprintf(v.detail, sizeof v.detail, "AI %u%%  |  %s", (unsigned)v.ai_guess_conf, addr);
+        } else {
+            snprintf(v.label, sizeof v.label, "Unnamed device");
+            if (d.company != 0xFFFF)
+                snprintf(v.detail, sizeof v.detail, "maker 0x%04X  |  %s", d.company, addr);
+            else
+                snprintf(v.detail, sizeof v.detail, "%s", addr);
+        }
         break;
     }
 }
@@ -297,6 +343,44 @@ void fill_view(const Device &d, uint32_t t, DeviceView &v) {
     v.away = d.kind == Kind::FindMy && d.findmy_len > 2;
     // Public addresses, Wi-Fi, and "static random" ones (top bits 11) stay put.
     v.stable_addr = d.addr_type != 1 || (d.addr[5] & 0xC0) == 0xC0;
+    v.behav_sig = d.behav_sig;
+
+    // Model 4: passive unknown BLE device fingerprinter
+    if (d.kind == Kind::Unknown && d.addr_type != kAddrTypeWifi && d.ad_len > 0) {
+        signal_ai::BleAdFeatures f{};
+        f.ad_type_mask = d.ad_type_mask;
+        f.addr_type = d.addr_type;
+        f.addr_msb = d.addr[5];
+        f.ad_len = d.ad_len;
+        f.mfg_len = d.mfg_len;
+        f.tx_power = d.tx_power;
+        f.adv_interval_ms = d.adv_int_ema;
+        f.entropy = d.entropy_ema;
+        f.le_only_flag = d.le_only;
+        auto g = signal_ai::ble_classify_unknown(f);
+        v.ai_guess = g.guess;
+        v.ai_guess_conf = g.conf;
+    }
+
+    // Model 2: behavioral tracker / "following you" scorer (BLE only, >= 60 s seen)
+    if (d.kind != Kind::WifiAP && v.seen_ms >= 60000 && d.count >= 3) {
+        uint32_t new_others = s_distinct_seen >= d.env_seen0 ? (s_distinct_seen - d.env_seen0) : 0u;
+        bool known_trk = d.kind == Kind::Tile || d.kind == Kind::SmartTag || v.away;
+        bool beacon_like = v.away || (v.ai_guess == signal_ai::BleGuess::BeaconTracker && v.ai_guess_conf >= 60) ||
+                           (d.le_only && d.name[0] == 0 && d.mfg_len >= 12);
+        signal_ai::TrackerInput tin{};
+        tin.seen_min = v.seen_ms / 60000.0f;
+        tin.moved_min = v.moved_s / 60.0f;
+        tin.streak_pings = (float)v.streak_pings;
+        tin.rssi_dbm = v.rssi;
+        tin.rssi_std = sqrtf(std::max(0.0f, d.rssi_var_ema));
+        tin.adv_interval_ms = d.adv_int_ema > 5.0f ? d.adv_int_ema : 500.0f;
+        tin.known_tracker_type = known_trk;
+        tin.away_or_beacon = beacon_like;
+        tin.env_turnover = std::min(3.0f, new_others / 20.0f);
+        v.follow_score = signal_ai::tracker_follow_score(tin);
+    }
+
     describe(d, v);
 }
 
@@ -334,23 +418,41 @@ void devices_feed(const uint8_t addr[6], uint8_t addr_type, int8_t rssi,
         memcpy(d->addr, addr, 6);
         d->addr_type = addr_type;
         d->company = 0xFFFF;
+        d->tx_power = 127;
         d->ema = rssi;
         d->peak = rssi;
         d->first_ms = t;
         d->last_ping_ms = t;
         d->streak_pings = 1;
         d->motion0 = s_motion_s;
+        d->env_seen0 = ++s_distinct_seen;
+        d->adv_int_ema = 500.0f;
+        d->entropy_ema = p.entropy;
     } else if (d->count > 0) {
-        if (elapsed_ms(t, d->last_ms) > kStreakResetMs) {
+        uint32_t dt_ms = elapsed_ms(t, d->last_ms);
+        if (dt_ms > kStreakResetMs) {
             d->first_ms = t;
             d->motion0 = s_motion_s;
+            d->env_seen0 = s_distinct_seen;
             d->last_ping_ms = t;
             d->streak_pings = 1;
-        } else if (elapsed_ms(t, d->last_ping_ms) >= kStreakPingMs) {
-            ++d->streak_pings;
-            d->last_ping_ms = t;
+        } else {
+            if (dt_ms >= 20 && dt_ms <= 10000)
+                d->adv_int_ema += 0.2f * ((float)dt_ms - d->adv_int_ema);
+            if (elapsed_ms(t, d->last_ping_ms) >= kStreakPingMs) {
+                ++d->streak_pings;
+                d->last_ping_ms = t;
+            }
         }
     }
+
+    // Update passive BLE behavioral & advertisement fingerprint fields
+    d->ad_type_mask |= p.ad_type_mask;
+    if (p.ad_len > d->ad_len) d->ad_len = p.ad_len;
+    if (p.mfg_len > d->mfg_len) d->mfg_len = p.mfg_len;
+    if (p.tx_power != 127) d->tx_power = p.tx_power;
+    if (p.le_only) d->le_only = true;
+    if (p.ad_len > 0) d->entropy_ema += 0.25f * (p.entropy - d->entropy_ema);
 
     if (p.name[0] && (p.name_complete || !d->name_complete || d->name[0] == 0)) {
         memcpy(d->name, p.name, sizeof d->name);
@@ -366,9 +468,25 @@ void devices_feed(const uint8_t addr[6], uint8_t addr_type, int8_t rssi,
     }
     if (d->kind == Kind::Unknown && d->name[0]) d->kind = Kind::Named;
 
+    {
+        signal_ai::BleAdFeatures f{};
+        f.ad_type_mask = d->ad_type_mask;
+        f.addr_type = d->addr_type;
+        f.addr_msb = d->addr[5];
+        f.ad_len = d->ad_len;
+        f.mfg_len = d->mfg_len;
+        f.tx_power = d->tx_power;
+        f.adv_interval_ms = d->adv_int_ema;
+        f.entropy = d->entropy_ema;
+        f.le_only_flag = d->le_only;
+        d->behav_sig = signal_ai::ble_behavioral_sig(f, d->company);
+    }
+
     // Smooth more when packets arrive in bursts.
     float a = (elapsed_ms(t, d->last_ms) > 1500) ? 0.6f : 0.25f;
-    d->ema = d->count ? d->ema + a * (rssi - d->ema) : rssi;
+    float diff = (float)rssi - d->ema;
+    if (d->count > 0) d->rssi_var_ema += 0.15f * (diff * diff - d->rssi_var_ema);
+    d->ema = d->count ? d->ema + a * diff : rssi;
     if (rssi > d->peak) d->peak = rssi;
     d->last_ms = t;
     ++d->count;

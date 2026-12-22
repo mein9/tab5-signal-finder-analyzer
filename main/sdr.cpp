@@ -51,6 +51,8 @@ struct BandLive {
     bool     valid = false;
     float    level = -120, floor = 0;
     uint32_t peak_hz = 0, at_ms = 0;
+    signal_ai::RfClass rf_class = signal_ai::RfClass::Quiet;
+    uint8_t            rf_conf = 0;
 };
 
 volatile SdrState s_state = SdrState::Off;
@@ -132,7 +134,7 @@ float burst_power_db(const uint8_t *iq, size_t n, bool *clipped) {
 // Measures one 2 MHz slice. Returns false if the dongle stopped answering.
 // Readings are reported with the tuner gain subtracted, so a slice measured
 // at low gain lines up with the others.
-bool measure(uint32_t hz, float *out_db) {
+bool measure(uint32_t hz, float *out_db, signal_ai::RfResult *out_rf) {
     esp_err_t err = esp_rtl_sdr_retune_hz(s_sdr, hz);
     if (err != ESP_OK) {
         *out_db = NAN;                      // can't tune here; not fatal
@@ -151,6 +153,7 @@ bool measure(uint32_t hz, float *out_db) {
         esp_rtl_sdr_set_tuner_gain(s_sdr, kGainTenthDb);
         if (!ok) return false;
     }
+    if (out_rf) *out_rf = signal_ai::rf_classify_iq(s_buf, kMeasureBytes);
     *out_db = db - gain / 10.0f + (clipped ? 3.0f : 0.0f);     // still clipped: at least this strong
     return true;
 }
@@ -166,14 +169,16 @@ bool sweep_band(size_t b, uint32_t around_hz = 0) {
     }
     float best = -200;
     uint32_t best_hz = 0;
+    signal_ai::RfResult best_rf{};
     bool any = false;
     for (uint32_t hz = first; hz < last; hz += kStepHz) {
         if (!s_wanted) return true;
         float db;
-        if (!measure(hz, &db)) return false;
+        signal_ai::RfResult rf{};
+        if (!measure(hz, &db, &rf)) return false;
         if (isnan(db)) continue;
         any = true;
-        if (db > best) { best = db; best_hz = hz; }
+        if (db > best) { best = db; best_hz = hz; best_rf = rf; }
     }
     Lock lock;
     uint32_t t = now_ms();
@@ -187,6 +192,8 @@ bool sweep_band(size_t b, uint32_t around_hz = 0) {
     l.peak_hz = best_hz;
     l.at_ms = t;
     l.valid = true;
+    l.rf_class = (best - l.floor >= 5.0f) ? best_rf.cls : signal_ai::RfClass::Quiet;
+    l.rf_conf  = (best - l.floor >= 5.0f) ? best_rf.conf : 0;
     if (s_focus == (int)b) {
         s_samples[s_head] = {t, (int8_t)std::clamp(best, -127.0f, 0.0f)};
         s_head = (s_head + 1) % kMaxSamples;
@@ -338,6 +345,10 @@ void sdr_task(void *) {
                 l.peak_hz = kBands[b].lo_hz + (b == 3 ? 23000000 : 5000000);
                 l.at_ms = t;
                 l.valid = true;
+                l.rf_class = b == 3 ? signal_ai::RfClass::Cellular
+                           : b == 4 ? signal_ai::RfClass::NarrowFM
+                                    : signal_ai::RfClass::Quiet;
+                l.rf_conf = b == 3 ? 94 : b == 4 ? 81 : 0;
                 if (s_focus == (int)b) {
                     s_samples[s_head] = {t, (int8_t)l.level};
                     s_head = (s_head + 1) % kMaxSamples;
@@ -397,7 +408,7 @@ void sdr_power_cycle() {
 void sdr_start() {
     s_lock = xSemaphoreCreateMutex();
     if (SDR_SELFTEST) s_wanted = true;
-    xTaskCreatePinnedToCore(sdr_task, "sdr", 8192, nullptr, 4, nullptr, 1);
+    xTaskCreatePinnedToCore(sdr_task, "sdr", 12288, nullptr, 4, nullptr, 1);
 }
 
 void sdr_set_wanted(bool wanted) { s_wanted = wanted || SDR_SELFTEST; }
@@ -444,6 +455,8 @@ SdrBand sdr_band(size_t i) {
     b.peak_hz = l.peak_hz;
     b.age_ms = l.valid ? elapsed_ms(t, l.at_ms) : 0u;
     b.valid = l.valid;
+    b.rf_class = l.rf_class;
+    b.rf_conf = l.rf_conf;
     return b;
 }
 

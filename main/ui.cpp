@@ -29,6 +29,7 @@
 #include "sdlog.h"
 #include "sdr.h"
 #include "selfcopy.h"
+#include "signal_ai.h"
 #include "kbd.h"
 #include "wifi_scan.h"
 
@@ -796,7 +797,15 @@ void phone_list(int sx, int sy) {
             char v[24];
             snprintf(v, sizeof v, "+%.0f dB", act);
             text(v, r.x + r.w - 24, r.y + 12, &fonts::FreeSansBold12pt7b, activity_color(act), top_right);
-            text(act >= 8 ? "active" : "quiet", r.x + r.w - 24, r.y + 44, &fonts::FreeSans9pt7b, MUTED, top_right);
+            if (act >= 5 && b.rf_class != signal_ai::RfClass::Quiet && b.rf_conf > 0) {
+                char tag[32];
+                snprintf(tag, sizeof tag, "%s %u%%", signal_ai::rf_class_short(b.rf_class), (unsigned)b.rf_conf);
+                uint32_t tc = b.rf_class == signal_ai::RfClass::Cellular ? GOOD
+                            : b.rf_class == signal_ai::RfClass::CwSpur   ? MUTED : WARN;
+                text(tag, r.x + r.w - 24, r.y + 44, &fonts::FreeSans9pt7b, tc, top_right);
+            } else {
+                text(act >= 8 ? "active" : "quiet", r.x + r.w - 24, r.y + 44, &fonts::FreeSans9pt7b, MUTED, top_right);
+            }
         }
         if ((int)i == s_phone_sel) {
             focus_outline(Rect{r.x + 3, r.y + 3, r.w - 6, r.h - 6});
@@ -847,9 +856,18 @@ void screen_phone() {
     int tx = P ? 60 : W / 2 + 20, ty = P ? y0 + 170 : y0;
     if (live) {
         text_wrap(activity_text(act), tx, ty + 10, W - tx - 40, &fonts::FreeSansBold12pt7b, TEXT, 32);
-        text_wrap("Above this band's quiet level. Phones transmit in bursts, so start a call or a speed "
-                  "test on the phone you're looking for.", tx, ty + 78, W - tx - 40, &fonts::FreeSans9pt7b,
-                  MUTED, 22);
+        if (act >= 5 && b.rf_class != signal_ai::RfClass::Quiet && b.rf_conf > 0) {
+            char rfmsg[96];
+            snprintf(rfmsg, sizeof rfmsg, "AI: %s (%u%%)%s",
+                     signal_ai::rf_class_name(b.rf_class), (unsigned)b.rf_conf,
+                     b.rf_class == signal_ai::RfClass::Cellular ? "" : " - likely not a phone");
+            uint32_t rc = b.rf_class == signal_ai::RfClass::Cellular ? GOOD : WARN;
+            text_wrap(rfmsg, tx, ty + 76, W - tx - 40, &fonts::FreeSansBold9pt7b, rc, 24);
+        } else {
+            text_wrap("Above this band's quiet level. Phones transmit in bursts, so start a call or a speed "
+                      "test on the phone you're looking for.", tx, ty + 78, W - tx - 40, &fonts::FreeSans9pt7b,
+                      MUTED, 22);
+        }
     } else {
         text_wrap(s_scan_on ? sdr_status_text() : "Scanning is off", tx, ty + 10, W - tx - 40,
                   &fonts::FreeSansBold12pt7b, WARN, 32);
@@ -1101,7 +1119,15 @@ void screen_list() {
                 text("PINNED", tagx, r.y + 16, &fonts::FreeSans9pt7b, ACCENT);
                 tagx += 92;
             }
-            if (sv && (sv->flags & kSavedWatch)) text("ALARM SET", tagx, r.y + 16, &fonts::FreeSans9pt7b, WARN);
+            if (sv && (sv->flags & kSavedWatch)) {
+                text("ALARM SET", tagx, r.y + 16, &fonts::FreeSans9pt7b, WARN);
+                tagx += 120;
+            }
+            if (!(sv && (sv->flags & kSavedPin)) && d.follow_score >= 60) {
+                char ft[24];
+                snprintf(ft, sizeof ft, "FOLLOW %u%%", (unsigned)d.follow_score);
+                text(ft, tagx, r.y + 16, &fonts::FreeSans9pt7b, d.follow_score >= 80 ? BAD : WARN);
+            }
             char det[160];
             if (sv && sv->name[0]) snprintf(det, sizeof det, "%s  |  %s", d.label, d.detail);
             else snprintf(det, sizeof det, "%s", d.detail);
@@ -1215,7 +1241,7 @@ void screen_finder() {
     text("dBm", 60 + big_w + 16, y0 + 20, &fonts::FreeSans18pt7b, MUTED);
 
     const char *line1, *line2 = "";
-    char lostmsg[96];
+    char lostmsg[96], proxmsg[64];
     if (lost) {
         line1 = r.last_ms ? "Signal lost" : "Listening...";
         if (r.last_ms) {
@@ -1226,7 +1252,8 @@ void screen_finder() {
             line2 = "Nothing from this device yet. AirPods only broadcast now and then.";
         }
     } else {
-        line1 = proximity_text(r.now);
+        snprintf(proxmsg, sizeof proxmsg, "%s  (%s)", proximity_text(r.now), signal_ai::distance_band(r.now));
+        line1 = proxmsg;
         if (!isnan(r.before)) {
             float d = r.now - r.before;
             line2 = d >= 3 ? "Getting warmer" : d <= -3 ? "Getting colder" : "About the same";
@@ -1455,20 +1482,37 @@ void screen_sweep() {
         text(line, px, 350 + pb, &fonts::FreeSansBold12pt7b, filled == kBins ? GOOD : TEXT);
 
         if (best >= 0 && filled >= 6) {
-            float rel = fmodf(best * 10.0f + 5.0f - s_heading + 540.0f, 360.0f) - 180.0f;
+            auto sw = signal_ai::sweep_analyze(s_bin, s_bin_set);
+            float est_deg = sw.valid ? sw.bearing_deg : (best * 10.0f + 5.0f);
+            float rel = fmodf(est_deg - s_heading + 540.0f, 360.0f) - 180.0f;
             if (rel < -180.0f) rel += 360.0f;
+            uint32_t bcol = (!sw.valid || sw.conf >= 65) ? GOOD : sw.conf >= 40 ? WARN : BAD;
             if (fabsf(rel) <= 15) snprintf(line, sizeof line, "Strongest: straight ahead");
             else snprintf(line, sizeof line, "Strongest: %.0f deg to your %s", fabsf(rel),
                           rel > 0 ? "right" : "left");
-            text(line, px, 400 + pb, &fonts::FreeSansBold18pt7b, GOOD);
-            // Arrow from the centre toward the strongest bin.
+            text(line, px, 400 + pb, &fonts::FreeSansBold18pt7b, bcol);
+            // Outer rim uncertainty cone from Huber-SVD harmonic fit.
+            if (sw.valid) {
+                float c0 = rel - sw.cone_half_deg - 90.0f;
+                float c1 = rel + sw.cone_half_deg - 90.0f;
+                canvas.fillArc(cx, cy, R + 6, R - 8, c0, c1, bcol);
+            }
+            // Arrow from the centre toward the stabilized bearing.
             float a = (rel - 90.0f) * (float)M_PI / 180.0f;
             int ex = cx + (int)(cosf(a) * (R - 10)), ey = cy + (int)(sinf(a) * (R - 10));
             canvas.drawWideLine(cx, cy, ex, ey, 7, TEXT);
             canvas.fillCircle(ex, ey, 14, TEXT);
-            snprintf(line, sizeof line, "best %.0f dBm, weakest %.0f dBm", hi, lo);
+            if (sw.valid) {
+                snprintf(line, sizeof line, "AI bearing %u%% (+/-%.0f deg)  |  %.0f..%.0f dBm",
+                         (unsigned)sw.conf, sw.cone_half_deg, lo, hi);
+            } else {
+                snprintf(line, sizeof line, "best %.0f dBm, weakest %.0f dBm", hi, lo);
+            }
             text(line, px, 446 + pb, &fonts::FreeSans12pt7b, MUTED);
-            if (hi - lo < 6)
+            if (sw.valid && sw.multipath)
+                text("Multipath echo detected - step sideways & retry.", px, 476 + pb,
+                     &fonts::FreeSans12pt7b, WARN);
+            else if (hi - lo < 6)
                 text("Small difference - try again more slowly, or move.", px, 476 + pb,
                      &fonts::FreeSans12pt7b, WARN);
         }

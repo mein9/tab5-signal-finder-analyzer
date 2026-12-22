@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <vector>
 
+#include "signal_ai.h"
+
 enum class Kind : uint8_t {
     Unknown,
     Named,        // has a broadcast name, nothing more specific
@@ -45,6 +47,10 @@ struct DeviceView {
     uint32_t streak_pings;  // distinct >=15 s sighting intervals in the current streak
     bool     away;          // Find My item separated from its owner
     bool     stable_addr;   // address does not rotate (public or static)
+    signal_ai::BleGuess ai_guess;      // passive AI category guess for Unknown BLE devices
+    uint8_t             ai_guess_conf; // 0..100%
+    uint8_t             follow_score;  // 0..100% behavioral "following you" likelihood
+    uint32_t            behav_sig;     // passive behavioral fingerprint across MAC rotations
 };
 
 struct Sample {
